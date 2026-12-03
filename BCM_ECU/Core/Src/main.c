@@ -137,7 +137,7 @@ typedef struct
 /* Standard CAN IDs, shared with the existing ECM. */
 #define BCM_CAN_ADAS_BRAKE         0x010U
 #define BCM_CAN_ECM_BRAKE          0x011U
-#define BCM_CAN_DRIVER_INPUT       0x022U
+#define BCM_CAN_DRIVER_INPUT       0x021U
 #define BCM_DRIVER_TIMEOUT_MS      200U
 #define BCM_CAN_SONAR              0x030U
 #define BCM_CAN_ADAS_MODE          0x050U
@@ -404,17 +404,17 @@ static void Bcm_BrakeAccept(BcmBrake *brake, const BcmCanFrame *frame)
     BcmBrakeSource *source;
     if (frame->id == BCM_CAN_DRIVER_INPUT)
     {
-        if (frame->length != 2U || (frame->bytes[0] > 100U && frame->bytes[0] != 0xFFU) || frame->bytes[1] > 1U)
+        if (frame->length != 4U || (frame->bytes[2] > 100U && frame->bytes[2] != 0xFFU) || frame->bytes[3] > 1U)
         {
             ++bcmDiagnostics.rejectedBrakeFrames;
             return;
         }
         taskENTER_CRITICAL();
         bcmDriverAt = frame->receivedAt;
-        bcmDriverValid = frame->bytes[0] <= 100U;
-        bcmDriverBrake = frame->bytes[1];
+        bcmDriverValid = frame->bytes[2] <= 100U;
+        bcmDriverBrake = frame->bytes[3];
         taskEXIT_CRITICAL();
-        if (frame->bytes[1] != 0U)
+        if (frame->bytes[3] != 0U)
             (void)xTaskNotify((TaskHandle_t)AdasModeTaskHandle, BCM_EVENT_BRAKE, eSetBits);
         return;
     }
@@ -432,7 +432,7 @@ static void Bcm_BrakeAccept(BcmBrake *brake, const BcmCanFrame *frame)
     {
         brake->assertedAt = frame->receivedAt;
         brake->hadAssertion = 1U;
-        /* Aggregate brake controls the lamp only. Physical pedal is 0x022. */
+        /* Aggregate brake controls the lamp only. Physical pedal is 0x021 byte 3. */
     }
 }
 
@@ -535,7 +535,7 @@ static uint8_t Bcm_ModeStep(uint8_t mode, uint8_t ccPressed, uint8_t accPressed,
     now = xTaskGetTickCount();
     taskEXIT_CRITICAL();
     /* 050 is the driver's requested mode. ADAS validates its own fresh
-     * copy of 022 before granting authority and reports the reason on 051. */
+     * copy of 021 before granting authority and reports the reason on 051. */
     bcmDiagnostics.driverStale = !rawValid ||
         (TickType_t)(now - rawAt) >= BCM_TICKS(BCM_DRIVER_TIMEOUT_MS);
     if (cancel != 0U || rawBrake != 0U || (ccHeld != 0U && accHeld != 0U))
