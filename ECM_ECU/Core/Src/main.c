@@ -50,6 +50,10 @@ typedef struct
 {
     TickType_t targetAt;
     TickType_t modeAt;
+    TickType_t statusAt;
+    uint8_t statusValid, statusFlags, statusTarget;
+    uint8_t statusMode, matchedTarget, hasMatch, mismatch;
+    TickType_t mismatchAt;
     uint8_t speedRequest;
     uint8_t targetValid;
     uint8_t mode;
@@ -89,13 +93,24 @@ typedef enum
 #define ECM_CAN_ADAS_BRAKE        0x010U
 #define ECM_CAN_BRAKE_STATUS      0x011U
 #define ECM_CAN_ADAS_TARGET       0x020U
-#define ECM_CAN_SPEED_STATUS      0x021U
+#define ECM_CAN_DRIVER_INPUT      0x022U
+#define ECM_CAN_ADAS_STATUS       0x051U
+#define ECM_ADAS_STATUS_TIMEOUT_MS 300U
+#define ECM_TARGET_SKEW_MS        30U /* allow the second positive command frame to arrive */
+#define ECM_DRIVER_FEEDBACK_MS    50U
+#define ECM_DRIVER_BRAKE_HOLD_MS  100U
+#define ECM_STATUS_AUTHORITY      0x01U
+#define ECM_STATUS_INHIBIT        0x02U
+#define ECM_CAN_SPEED_STATUS      0x021U /* Cluster: measured RPM and model km/h. */
+#define ECM_CAN_MODEL_FEEDBACK    0x023U /* ADAS: same pair as the cluster frame. */
+#define ECM_CAN_STEERING          0x040U /* Cluster: signed steering position in whole degrees. */
 #define ECM_CAN_ADAS_MODE         0x050U
 #define ECM_CAN_ENVIRONMENT       0x070U
 #define ECM_MODE_CRUISE_MASK      0x03U  /* bit 0 ACC, bit 1 CC, bit 2 AEB */
 #define ECM_RPM_PER_BYTE_STEP     10.0f
-#define ECM_SPEED_MAX_KMH         240U
-#define ECM_RPM_AT_MAX_SPEED      2400.0f  /* simulated scale: calibrate on the model */
+#define ECM_MODEL_SPEED_MAX_KMH   240U
+/* Match ADAS_RPM_AT_MAX_SPEED. This is the model display and control scale. */
+#define ECM_MODEL_RPM_AT_MAX_SPEED 270.0f
 
 #define ECM_CONTROL_MS            10U
 #define ECM_ADC_PERIOD_MS         10U
@@ -118,7 +133,7 @@ typedef enum
 #define ECM_MAX_DUTY              1000U    /* permille, initial bench limit */
 #define ECM_DUTY_RISE_PER_STEP    20U
 #define ECM_DUTY_FULL             1000U
-#define ECM_MIN_RUN_DUTY          420U    /* ~42% PWM (vu?t ngu?ng ma sát tinh 1.394V) */
+#define ECM_MIN_RUN_DUTY          420U    /* ~42% PWM (vu?t ngu?ng ma sÃ¡t tinh 1.394V) */
 
 #define ECM_ADC_THROTTLE          0U
 #define ECM_ADC_STEERING          1U
@@ -129,11 +144,20 @@ typedef enum
 #define ECM_STEER_LEFT_ADC        0U
 #define ECM_STEER_CENTER_ADC      2048U
 #define ECM_STEER_RIGHT_ADC       4095U
+/* Default scale from the network design. Adjust to measured travel if needed. */
+#define ECM_STEER_LEFT_TRAVEL_DEG  45U
+#define ECM_STEER_RIGHT_TRAVEL_DEG 45U
+#define ECM_STEER_WIRE_LIMIT_DEG   45U
+#define ECM_STEER_UNAVAILABLE      0x80U
 #define ECM_SERVO_LEFT_US         1000U
 #define ECM_SERVO_CENTER_US       1500U
 #define ECM_SERVO_RIGHT_US        2000U
 #define ECM_FUEL_EMPTY_ADC        0U
-#define ECM_FUEL_FULL_ADC         4095U
+#ifndef ECM_FUEL_FULL_ADC
+/* Provisional full point: the level sender reached about 50% on the 4095 scale.
+ * Set to the settled PA4 ADC count measured with the reservoir full. */
+#define ECM_FUEL_FULL_ADC         2048U
+#endif
 #define ECM_SENSOR_UNAVAILABLE    0xFFU
 /* Enter two calibration points for a linear sensor. For an NTC, replace
  * Ecm_CoolantByte with the sensor's calibration curve. */
@@ -143,11 +167,11 @@ typedef enum
 //#define ECM_COOLANT_LOW_C          0U
 //#define ECM_COOLANT_HIGH_C        125U
 
-#define ECM_COOLANT_CALIBRATED    1      /* B?t bu?c d?i t? 0 -> 1 d? m? khóa Byte 1 */
+#define ECM_COOLANT_CALIBRATED    1      /* B?t bu?c d?i t? 0 -> 1 d? m? khÃ³a Byte 1 */
 #define ECM_COOLANT_ADC_LOW       1550U  /* M?c ADC khi ngu?i (~0x26) */
-#define ECM_COOLANT_ADC_HIGH      80U    /* M?c ADC khi d?t nóng (~0x02) */
-#define ECM_COOLANT_LOW_C         28U    /* Nhi?t d? phòng (°C) */
-#define ECM_COOLANT_HIGH_C        100U   /* Nhi?t d? t?i da tuong ?ng (°C) */
+#define ECM_COOLANT_ADC_HIGH      80U    /* M?c ADC khi d?t nÃ³ng (~0x02) */
+#define ECM_COOLANT_LOW_C         28U    /* Nhi?t d? phÃ²ng (Â°C) */
+#define ECM_COOLANT_HIGH_C        100U   /* Nhi?t d? t?i da tuong ?ng (Â°C) */
 
 #define ECM_TICKS(ms) ((TickType_t)(((uint32_t)(ms) * configTICK_RATE_HZ + 999U) / 1000U))
 /* USER CODE END PD */
@@ -181,6 +205,7 @@ static volatile uint8_t appInterruptsReady;
 static volatile uint8_t adcComplete;
 static volatile uint8_t pedalPulse;
 static volatile uint8_t brakeStatus;
+static volatile uint8_t driverBrakeStatus; /* Physical pedal only, never ADAS feedback. */
 
 /* Writable only by the control task after startup. */
 static uint16_t appliedDuty;
@@ -221,6 +246,14 @@ static uint16_t Ecm_Scale(uint16_t value, uint16_t from, uint16_t to, uint16_t r
     if (offset <= 0 || span == 0) return 0U;
     if (offset >= span) return range;
     return (uint16_t)((offset * range + span / 2) / span);
+}
+
+/* Same median for ADC and signed encoder samples. One isolated spike is rejected. */
+static float Ecm_Median3(float a, float b, float c)
+{
+    if (a > b) { float swap = a; a = b; b = swap; }
+    if (c <= a) return a;
+    return c < b ? c : b;
 }
 
 static uint8_t Ecm_BrakePressed(void)
@@ -290,7 +323,7 @@ static void Ecm_CanStart(void)
 {
     ecmStartupError = ECM_START_CAN;
     Ecm_CanFilterPair(0U, ECM_CAN_ADAS_BRAKE, ECM_CAN_ADAS_TARGET);
-    Ecm_CanFilterPair(1U, ECM_CAN_ADAS_MODE, ECM_CAN_ADAS_MODE);
+    Ecm_CanFilterPair(1U, ECM_CAN_ADAS_MODE, ECM_CAN_ADAS_STATUS);
 
     if (HAL_CAN_Start(&hcan) != HAL_OK ||
         HAL_CAN_ActivateNotification(&hcan, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK)
@@ -327,6 +360,7 @@ static uint8_t Ecm_CanSend(uint16_t id, uint8_t length, const uint8_t *bytes)
 static void Ecm_AcceptAdasFrame(const CAN_RxHeaderTypeDef *header, const uint8_t *bytes)
 {
     if (header->IDE != CAN_ID_STD || header->RTR != CAN_RTR_DATA) return;
+    TickType_t now = xTaskGetTickCountFromISR();
 
     switch (header->StdId)
     {
@@ -340,25 +374,68 @@ static void Ecm_AcceptAdasFrame(const CAN_RxHeaderTypeDef *header, const uint8_t
             break;
 
         case ECM_CAN_ADAS_TARGET:
-            adasState.targetValid = header->DLC == 2U && bytes[1] <= ECM_SPEED_MAX_KMH;
+            adasState.targetValid = header->DLC == 2U && bytes[1] <= ECM_MODEL_SPEED_MAX_KMH;
             if (adasState.targetValid != 0U)
             {
-                /* Byte 0 is the companion RPM request. Speed (byte 1) drives CC/ACC. */
+                /* Byte 0 is the companion RPM target; byte 1 is the ADAS model speed target. */
                 adasState.speedRequest = bytes[1];
-                adasState.targetAt = xTaskGetTickCountFromISR();
+                adasState.targetAt = now;
+            }
+            break;
+
+        case ECM_CAN_ADAS_STATUS:
+            if (header->DLC == 8U && bytes[0] == 1U && bytes[1] <= 5U &&
+                bytes[2] <= 9U && bytes[3] <= 5U && (bytes[4] & 0xC0U) == 0U &&
+                bytes[5] <= 240U && bytes[6] <= 240U && bytes[7] <= 12U)
+            {
+                adasState.statusFlags = bytes[4];
+                adasState.statusTarget = bytes[6];
+                adasState.statusMode = bytes[1] != 0U && bytes[2] == 0U ? 2U :
+                                       bytes[2] != 0U && bytes[1] == 0U ? 1U : 0U;
+                adasState.statusAt = now;
+                adasState.statusValid = 1U;
             }
             break;
 
         case ECM_CAN_ADAS_MODE:
-            if (header->DLC == 1U && (bytes[0] & 0xF8U) == 0U)
+            if (header->DLC == 1U && (bytes[0] & 0xF8U) == 0U && (bytes[0] & 3U) != 3U)
             {
+                if (((adasState.mode ^ bytes[0]) & ECM_MODE_CRUISE_MASK) != 0U)
+                {
+                    adasState.hasMatch = 0U;
+                    adasState.mismatch = 0U;
+                    adasState.targetValid = 0U;
+                }
                 adasState.mode = bytes[0];
-                adasState.modeAt = xTaskGetTickCountFromISR();
+                adasState.modeAt = now;
             }
             break;
 
         default:
-            break;
+            return;
+    }
+    if (header->StdId != ECM_CAN_ADAS_TARGET && header->StdId != ECM_CAN_ADAS_STATUS) return;
+    /* Track the interval, not the last unequal frame, so retries cannot extend it. */
+    if (!adasState.targetValid || !adasState.statusValid || !adasState.speedRequest ||
+        !adasState.statusTarget || !(adasState.statusFlags & ECM_STATUS_AUTHORITY) ||
+        (adasState.statusFlags & ECM_STATUS_INHIBIT) || !adasState.statusMode ||
+        adasState.statusMode != (adasState.mode & ECM_MODE_CRUISE_MASK) ||
+        (TickType_t)(now - adasState.targetAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS) ||
+        (TickType_t)(now - adasState.statusAt) >= ECM_TICKS(ECM_ADAS_STATUS_TIMEOUT_MS))
+    {
+        adasState.hasMatch = 0U;
+        adasState.mismatch = 0U;
+    }
+    else if (adasState.speedRequest == adasState.statusTarget)
+    {
+        adasState.matchedTarget = adasState.speedRequest;
+        adasState.hasMatch = 1U;
+        adasState.mismatch = 0U;
+    }
+    else if (!adasState.mismatch)
+    {
+        adasState.mismatchAt = now;
+        adasState.mismatch = 1U;
     }
 }
 
@@ -371,12 +448,13 @@ static float Ecm_ClampFloat(float value, float low, float high)
 
 static uint16_t Ecm_CruiseDuty(uint8_t requestKmh, float actualRpm, TickType_t elapsed)
 {
-    float requestedRpm = (ECM_RPM_AT_MAX_SPEED / ECM_SPEED_MAX_KMH) * requestKmh;
+    float requestedRpm = (ECM_MODEL_RPM_AT_MAX_SPEED / ECM_MODEL_SPEED_MAX_KMH) * requestKmh;
     float speedMagnitude = actualRpm < 0.0f ? -actualRpm : actualRpm;
     float error = requestedRpm - speedMagnitude;
-    float feedForward = ((float)ECM_MAX_DUTY / ECM_SPEED_MAX_KMH) * requestKmh;
+    float feedForward = ((float)ECM_MAX_DUTY / ECM_MODEL_SPEED_MAX_KMH) * requestKmh;
     float proportional = 0.40f * error;
     float output = feedForward + proportional + cruiseIntegral;
+    if (requestKmh == 0U) return 0U;
 
     /* Initial bench gains. Integrate only when doing so will not wind up the output. */
     if ((output > 0.0f && output < ECM_MAX_DUTY) ||
@@ -388,14 +466,47 @@ static uint16_t Ecm_CruiseDuty(uint8_t requestKmh, float actualRpm, TickType_t e
             -(float)ECM_MAX_DUTY, (float)ECM_MAX_DUTY);
     }
 
-    return (uint16_t)(Ecm_ClampFloat(feedForward + proportional + cruiseIntegral,
-                                    0.0f, (float)ECM_MAX_DUTY) + 0.5f);
+    /* Convert the PI effort through the same motor dead zone as the pedal.
+     * Zero effort must still coast, including when following a slower target. */
+    uint16_t effort = (uint16_t)(Ecm_ClampFloat(feedForward + proportional + cruiseIntegral,
+                                               0.0f, (float)ECM_MAX_DUTY) + 0.5f);
+    if (effort == 0U) return 0U;
+    return ECM_MIN_RUN_DUTY + Ecm_Scale(effort, 0U, ECM_MAX_DUTY,
+                                        ECM_MAX_DUTY - ECM_MIN_RUN_DUTY);
+}
+
+/* 0 = local pedal, 1 = ADAS target, 2 = inhibit propulsion.
+ * Kept separate so the authority lease can be tested independently. */
+static uint8_t Ecm_AdasAuthority(const EcmAdas *adas, TickType_t now)
+{
+    uint8_t selected = (adas->mode & ECM_MODE_CRUISE_MASK) != 0U;
+    uint8_t fresh = adas->statusValid &&
+        (TickType_t)(now - adas->statusAt) < ECM_TICKS(ECM_ADAS_STATUS_TIMEOUT_MS);
+    if (adas->statusValid && (adas->statusFlags & ECM_STATUS_INHIBIT)) return 2U;
+    if (!selected) return 0U;
+    if (!fresh || (TickType_t)(now - adas->modeAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS)) return 2U;
+    if (!(adas->statusFlags & ECM_STATUS_AUTHORITY)) return 0U;
+    if (adas->statusMode != (adas->mode & ECM_MODE_CRUISE_MASK) ||
+        !adas->hasMatch || !adas->targetValid || !adas->speedRequest || !adas->statusTarget ||
+        (adas->mismatch && (TickType_t)(now - adas->mismatchAt) >= ECM_TICKS(ECM_TARGET_SKEW_MS)) ||
+        (TickType_t)(now - adas->targetAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS)) return 2U;
+    return 1U;
+}
+
+static uint8_t Ecm_DriveTarget(const EcmAdas *adas)
+{
+    uint8_t kmh = adas->matchedTarget;
+    if (adas->speedRequest < kmh) kmh = adas->speedRequest;
+    if (adas->statusTarget < kmh) kmh = adas->statusTarget;
+    return kmh;
 }
 
 static void Ecm_ControlTask(void *argument)
 {
     TickType_t lastControl;
     TickType_t lastBrake = 0U;
+    TickType_t rawBrakeAt = 0U;
+    uint8_t rawBrakeHeld = 0U;
     uint8_t brakeHeld = 0U;
     uint8_t cruiseWasActive = 0U;
     (void)argument;
@@ -413,7 +524,7 @@ static void Ecm_ControlTask(void *argument)
         uint16_t desired;
         uint8_t pedal;
         uint8_t stoppedByInput;
-        uint8_t cruise;
+        uint8_t cruise, authority;
 
         taskENTER_CRITICAL();
         input = analogState;
@@ -431,6 +542,19 @@ static void Ecm_ControlTask(void *argument)
         if ((TickType_t)(now - speed.updatedAt) >= ECM_TICKS(ECM_INPUT_TIMEOUT_MS))
             speed.valid = 0U;
 
+        /* Latch even a brief physical press for the CAN consumers. */
+        if (pedal != 0U || Ecm_BrakePressed() != 0U)
+        {
+            rawBrakeHeld = 1U;
+            rawBrakeAt = now;
+        }
+        else if ((TickType_t)(now - rawBrakeAt) >= ECM_TICKS(ECM_DRIVER_BRAKE_HOLD_MS))
+            rawBrakeHeld = 0U;
+        if (driverBrakeStatus != rawBrakeHeld)
+        {
+            driverBrakeStatus = rawBrakeHeld;
+            xTaskNotifyGive(brakeTxTask);
+        }
         if (pedal != 0U || Ecm_BrakePressed() != 0U || adas.brake != 0U || adas.brakePulse != 0U)
         {
             brakeHeld = 1U;
@@ -446,15 +570,12 @@ static void Ecm_ControlTask(void *argument)
             xTaskNotifyGive(brakeTxTask);
         }
 
-        cruise = (adas.mode & ECM_MODE_CRUISE_MASK) != 0U;
+        authority = Ecm_AdasAuthority(&adas, now);
+        cruise = authority == 1U;
         if (cruise != cruiseWasActive) cruiseIntegral = 0.0f;
         cruiseWasActive = cruise;
-        stoppedByInput = brakeHeld != 0U || input.valid == 0U ||
-                         (cruise != 0U &&
-                          (speed.valid == 0U || adas.targetValid == 0U ||
-                           adas.speedRequest == 0U ||
-                           (TickType_t)(now - adas.modeAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS) ||
-                           (TickType_t)(now - adas.targetAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS)));
+        stoppedByInput = brakeHeld != 0U || input.valid == 0U || authority == 2U ||
+                         (cruise != 0U && speed.valid == 0U);
 
         if (stoppedByInput != 0U)
         {
@@ -468,14 +589,11 @@ static void Ecm_ControlTask(void *argument)
             Ecm_UpdateSteering(&input);
             if (stoppedByInput == 0U)
             {
-               /*desired = cruise != 0U
-                   ? Ecm_CruiseDuty(adas.speedRequest, speed.rpm, elapsed)
-                   : Ecm_Scale(input.throttle, ECM_THROTTLE_IDLE_ADC,
-                               ECM_THROTTLE_FULL_ADC, ECM_MAX_DUTY);*/
-							
-							if (cruise != 0U)
+                EcmAdas latest;
+                uint8_t latestAuthority;
+                if (cruise != 0U)
                 {
-                    desired = Ecm_CruiseDuty(adas.speedRequest, speed.rpm, elapsed);
+                    desired = Ecm_CruiseDuty(Ecm_DriveTarget(&adas), speed.rpm, elapsed);
                 }
                 else if (input.throttle <= ECM_THROTTLE_IDLE_ADC)
                 {
@@ -493,16 +611,18 @@ static void Ecm_ControlTask(void *argument)
                 /* Recheck urgent input after calculating the duty. A CAN or GPIO
                  * interrupt may have occurred while the control snapshot was in use. */
                 taskENTER_CRITICAL();
+                latest = adasState;
+                latestAuthority = Ecm_AdasAuthority(&latest, xTaskGetTickCount());
                 if (pedalPulse != 0U || Ecm_BrakePressed() != 0U ||
-                    adasState.brake != 0U || adasState.brakePulse != 0U ||
-                    adasState.mode != adas.mode ||
-                    (cruise != 0U && (adasState.targetValid == 0U ||
-                                     adasState.speedRequest != adas.speedRequest)))
+                    latest.brake || latest.brakePulse || latestAuthority != authority ||
+                    (cruise && latest.mode != adas.mode))
                 {
                     Ecm_MotorDrive(ECM_DRIVE_OFF, 0U);
                 }
                 else
                 {
+                    if (cruise && Ecm_DriveTarget(&latest) < Ecm_DriveTarget(&adas) &&
+                        desired > appliedDuty) desired = appliedDuty;
                     Ecm_MotorDrive(ECM_DRIVE_FORWARD, desired);
                 }
                 taskEXIT_CRITICAL();
@@ -520,6 +640,8 @@ static void Ecm_EncoderTask(void *argument)
     TickType_t wake = xTaskGetTickCount();
     TickType_t lastSample = wake;
     uint16_t previous = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
+    float olderRpm = 0.0f, previousRpm = 0.0f;
+    uint8_t historyValid = 0U;
     (void)argument;
 
     for (;;)
@@ -546,6 +668,14 @@ static void Ecm_EncoderTask(void *argument)
                      (ECM_ENCODER_COUNTS_REV * (float)elapsed);
         sample.updatedAt = now;
         sample.valid = elapsed < ECM_TICKS(ECM_INPUT_TIMEOUT_MS);
+        if (sample.valid)
+        {
+            float raw = sample.rpm;
+            if (historyValid) sample.rpm = Ecm_Median3(olderRpm, previousRpm, raw);
+            olderRpm = historyValid ? previousRpm : raw;
+            previousRpm = raw;
+        }
+        historyValid = sample.valid;
 
         taskENTER_CRITICAL();
         encoderState = sample;
@@ -565,6 +695,43 @@ static uint8_t Ecm_CoolantByte(uint16_t raw)
 #endif
 }
 
+static void Ecm_EncodeSpeed(float rpm, uint8_t payload[2])
+{
+    const float magnitude = rpm < 0.0f ? -rpm : rpm;
+    const float modelKmh = magnitude * ECM_MODEL_SPEED_MAX_KMH / ECM_MODEL_RPM_AT_MAX_SPEED;
+
+    payload[0] = (uint8_t)(Ecm_ClampFloat(magnitude / ECM_RPM_PER_BYTE_STEP, 0.0f, 255.0f) + 0.5f);
+    payload[1] = (uint8_t)(Ecm_ClampFloat(modelKmh, 0.0f, (float)ECM_MODEL_SPEED_MAX_KMH) + 0.5f);
+}
+
+static uint8_t Ecm_SteeringByte(uint16_t adc)
+{
+    int16_t angle;
+    if (adc < ECM_STEER_CENTER_ADC)
+    {
+        angle = -(int16_t)Ecm_Scale(adc, ECM_STEER_CENTER_ADC,
+                                    ECM_STEER_LEFT_ADC, ECM_STEER_LEFT_TRAVEL_DEG);
+    }
+    else
+    {
+        angle = (int16_t)Ecm_Scale(adc, ECM_STEER_CENTER_ADC,
+                                   ECM_STEER_RIGHT_ADC, ECM_STEER_RIGHT_TRAVEL_DEG);
+    }
+    if (angle < -(int16_t)ECM_STEER_WIRE_LIMIT_DEG) angle = -(int16_t)ECM_STEER_WIRE_LIMIT_DEG;
+    if (angle >  (int16_t)ECM_STEER_WIRE_LIMIT_DEG) angle =  (int16_t)ECM_STEER_WIRE_LIMIT_DEG;
+    return (uint8_t)angle;
+}
+
+static void Ecm_CanSendTelemetry(uint16_t id, uint8_t length, const uint8_t *bytes)
+{
+    if (!Ecm_CanSend(id, length, bytes))
+    {
+        /* Give the shared mailboxes time to drain. Brake TX remains higher priority. */
+        vTaskDelay(ECM_TICKS(ECM_CAN_RETRY_MS));
+        (void)Ecm_CanSend(id, length, bytes);
+    }
+}
+
 static void Ecm_TelemetryTask(void *argument)
 {
     TickType_t wake = xTaskGetTickCount();
@@ -576,37 +743,39 @@ static void Ecm_TelemetryTask(void *argument)
         EcmAnalog input;
         EcmEncoder speed;
         TickType_t now;
-        uint8_t frame[2];
-        float rpm;
+        uint8_t frame[2], steering;
+        uint8_t analogFresh;
 
         taskENTER_CRITICAL();
         input = analogState;
         speed = encoderState;
-        taskEXIT_CRITICAL();
         now = xTaskGetTickCount();
+        taskEXIT_CRITICAL();
+        analogFresh = input.valid != 0U &&
+                      (TickType_t)(now - input.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS);
 
         if (speed.valid != 0U &&
             (TickType_t)(now - speed.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS))
         {
-            rpm = speed.rpm < 0.0f ? -speed.rpm : speed.rpm;
-            frame[0] = (uint8_t)(Ecm_ClampFloat(rpm / ECM_RPM_PER_BYTE_STEP, 0.0f, 255.0f) + 0.5f);
-            frame[1] = (uint8_t)(Ecm_ClampFloat(rpm * ECM_SPEED_MAX_KMH / ECM_RPM_AT_MAX_SPEED,
-                                                0.0f, (float)ECM_SPEED_MAX_KMH) + 0.5f);
-            (void)Ecm_CanSend(ECM_CAN_SPEED_STATUS, sizeof(frame), frame);
+            Ecm_EncodeSpeed(speed.rpm, frame);
+            Ecm_CanSendTelemetry(ECM_CAN_MODEL_FEEDBACK, sizeof(frame), frame);
+            Ecm_CanSendTelemetry(ECM_CAN_SPEED_STATUS, sizeof(frame), frame);
         }
+
+        steering = analogFresh ? Ecm_SteeringByte(input.steering) : ECM_STEER_UNAVAILABLE;
+        Ecm_CanSendTelemetry(ECM_CAN_STEERING, 1U, &steering);
 
         if ((TickType_t)(now - lastEnv) >= ECM_TICKS(ECM_ENV_FEEDBACK_MS))
         {
             lastEnv = now;
             frame[0] = ECM_SENSOR_UNAVAILABLE;
             frame[1] = ECM_SENSOR_UNAVAILABLE;
-            if (input.valid != 0U &&
-                (TickType_t)(now - input.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS))
+            if (analogFresh)
             {
                 frame[0] = (uint8_t)Ecm_Scale(input.fuel, ECM_FUEL_EMPTY_ADC, ECM_FUEL_FULL_ADC, 100U);
                 frame[1] = Ecm_CoolantByte(input.coolant);
             }
-            (void)Ecm_CanSend(ECM_CAN_ENVIRONMENT, sizeof(frame), frame);
+            Ecm_CanSendTelemetry(ECM_CAN_ENVIRONMENT, sizeof(frame), frame);
         }
 
         vTaskDelayUntil(&wake, ECM_TICKS(ECM_SPEED_FEEDBACK_MS));
@@ -615,18 +784,28 @@ static void Ecm_TelemetryTask(void *argument)
 
 static void Ecm_BrakeTxTask(void *argument)
 {
-    TickType_t wait;
-    uint8_t frame;
     (void)argument;
-
     for (;;)
     {
-        frame = brakeStatus;
-        wait = Ecm_CanSend(ECM_CAN_BRAKE_STATUS, 1U, &frame) != 0U
-               ? ECM_TICKS(ECM_BRAKE_HEARTBEAT_MS) : ECM_TICKS(ECM_CAN_RETRY_MS);
-        (void)ulTaskNotifyTake(pdTRUE, wait);
+        EcmAnalog input;
+        uint8_t driver[2], brake, ok;
+        TickType_t now;
+        taskENTER_CRITICAL();
+        input = analogState;
+        driver[1] = driverBrakeStatus;
+        brake = brakeStatus;
+        taskEXIT_CRITICAL();
+        now = xTaskGetTickCount();
+        driver[0] = input.valid != 0U &&
+            (TickType_t)(now - input.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS)
+            ? (uint8_t)Ecm_Scale(input.throttle, ECM_THROTTLE_IDLE_ADC, ECM_THROTTLE_FULL_ADC, 100U)
+            : 0xFFU;
+        ok = Ecm_CanSend(ECM_CAN_BRAKE_STATUS, 1U, &brake);
+        if (!Ecm_CanSend(ECM_CAN_DRIVER_INPUT, 2U, driver)) ok = 0U;
+        (void)ulTaskNotifyTake(pdTRUE, ECM_TICKS(ok ? ECM_DRIVER_FEEDBACK_MS : ECM_CAN_RETRY_MS));
     }
 }
+
 /* USER CODE END 0 */
 
 /**
@@ -1235,35 +1414,49 @@ void StartDefaultTask(void const * argument)
 {
   /* USER CODE BEGIN 5 */
   TickType_t wake = xTaskGetTickCount();
+  EcmAnalog input = {0};
+  uint16_t olderThrottle = 0U, previousThrottle = 0U;
+  uint32_t fuelSum = 0U, coolantSum = 0U;
   (void)argument;
 
   for (;;)
   {
-    EcmAnalog input = {0};
-
     (void)ulTaskNotifyTake(pdTRUE, 0U);
     adcComplete = 0U;
     if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adcDma.words, ECM_ADC_CHANNELS) == HAL_OK &&
         ulTaskNotifyTake(pdTRUE, ECM_TICKS(ECM_ADC_TIMEOUT_MS)) != 0U &&
         adcComplete != 0U)
     {
-      input.throttle = adcDma.values[ECM_ADC_THROTTLE];
+      TickType_t now = xTaskGetTickCount();
+      uint16_t throttle = adcDma.values[ECM_ADC_THROTTLE];
+      uint16_t fuel = adcDma.values[ECM_ADC_FUEL];
+      uint16_t coolant = adcDma.values[ECM_ADC_COOLANT];
+      if (!input.valid || (TickType_t)(now - input.updatedAt) >= ECM_TICKS(ECM_INPUT_TIMEOUT_MS))
+      {
+        olderThrottle = previousThrottle = throttle;
+        fuelSum = 8U * fuel;
+        coolantSum = 8U * coolant;
+      }
+      input.throttle = (uint16_t)Ecm_Median3(olderThrottle, previousThrottle, throttle);
+      olderThrottle = previousThrottle;
+      previousThrottle = throttle;
       input.steering = adcDma.values[ECM_ADC_STEERING];
-      input.fuel = adcDma.values[ECM_ADC_FUEL];
-      input.coolant = adcDma.values[ECM_ADC_COOLANT];
-      input.updatedAt = xTaskGetTickCount();
+      fuelSum = fuelSum - (fuelSum + 4U) / 8U + fuel;
+      coolantSum = coolantSum - (coolantSum + 4U) / 8U + coolant;
+      input.fuel = (uint16_t)((fuelSum + 4U) / 8U);
+      input.coolant = (uint16_t)((coolantSum + 4U) / 8U);
+      input.updatedAt = now;
       input.valid = 1U;
+      taskENTER_CRITICAL();
+      analogState = input;
+      taskEXIT_CRITICAL();
     }
     else
     {
       (void)HAL_ADC_Stop_DMA(&hadc1);
+      /* A missed conversion must not publish four zeros or refresh the last sample.
+       * Every consumer independently enforces the original 50 ms age limit. */
     }
-
-    taskENTER_CRITICAL();
-    analogState = input;
-    taskEXIT_CRITICAL();
-
-    if (input.valid == 0U) xTaskNotifyGive(controlTask);
     vTaskDelayUntil(&wake, ECM_TICKS(ECM_ADC_PERIOD_MS));
   }
   /* USER CODE END 5 */
