@@ -78,7 +78,7 @@ typedef struct {
 
 typedef struct {
     uint32_t rxAccepted, rxRejected, rxDropped, canErrors, txSubmitted, txBusy;
-    uint32_t sonarTimeouts[3], sonarRejected[3], controlCycles;
+    uint32_t sonarTimeouts[3], sonarStuckHigh[3], sonarRejected[3], controlCycles;
     uint32_t lastControlMs, lastSonarMs, lastTxMs;
     uint32_t freeHeap, minimumHeap;
     uint16_t stackFreeWords[5];
@@ -104,7 +104,7 @@ typedef struct {
 #define ADAS_CAN_BRAKE          0x010U
 #define ADAS_CAN_ECM_BRAKE      0x011U
 #define ADAS_CAN_TARGET         0x020U
-#define ADAS_CAN_SPEED          0x021U
+#define ADAS_CAN_SPEED          0x021U  /* Same measured motion as the cluster. */
 #define ADAS_CAN_DRIVER         0x022U
 #define ADAS_CAN_SONAR          0x030U
 #define ADAS_CAN_MODE           0x050U
@@ -115,7 +115,7 @@ typedef struct {
 #define ADAS_MODE_CC            0x02U
 #define ADAS_MODE_AEB           0x04U
 #define ADAS_SPEED_MAX_KMH      240U
-#define ADAS_RPM_AT_MAX_SPEED   2400U
+#define ADAS_RPM_AT_MAX_SPEED   270U /* Match ECM_MODEL_RPM_AT_MAX_SPEED. */
 #define ADAS_RPM_BYTE_STEP      10U
 #define ADAS_CC_MIN_KMH         30U
 #define ADAS_CC_MAX_KMH         120U
@@ -146,7 +146,7 @@ typedef struct {
 #define ADAS_WIRE_INVALID        0xFFU
 
 /* Geometry scale 1:100: simulated km/h -> physical tabletop cm/s.
- * Calibrate this together with ECM_RPM_AT_MAX_SPEED before moving a model. */
+ * Calibrate this together with ECM_MODEL_RPM_AT_MAX_SPEED before moving a model. */
 #define ADAS_MODEL_DISTANCE_SCALE 100U
 #define ADAS_ACC_HEADWAY_MS       1500U
 #define ADAS_ACC_STOP_CM          30U
@@ -266,6 +266,25 @@ static void Adas_Init(AdasController *s, uint32_t nowMs)
     s->ttcMs = UINT16_MAX;
 }
 
+/* Bounds are expressed in half-RPM units to include rounding at both ends
+ * of a wire RPM bucket. Clamp at the same speed limit as ECM. */
+static uint8_t RpmBoundaryKmh(uint32_t twiceRpm)
+{
+    uint32_t kmh = (twiceRpm * ADAS_SPEED_MAX_KMH + ADAS_RPM_AT_MAX_SPEED)
+                 / (2U * ADAS_RPM_AT_MAX_SPEED);
+    return LimitSpeed(kmh, 0U, ADAS_SPEED_MAX_KMH);
+}
+
+static int Adas_SpeedMatchesRpm(uint8_t rpmByte, uint8_t speedKmh)
+{
+    uint32_t twiceCenterRpm = 2U * rpmByte * ADAS_RPM_BYTE_STEP;
+    uint32_t lowerRpm = rpmByte == 0U ? 0U : twiceCenterRpm - ADAS_RPM_BYTE_STEP;
+    uint8_t minKmh = RpmBoundaryKmh(lowerRpm);
+    uint8_t maxKmh = rpmByte == UINT8_MAX ? ADAS_SPEED_MAX_KMH
+                                         : RpmBoundaryKmh(twiceCenterRpm + ADAS_RPM_BYTE_STEP);
+    return speedKmh >= minKmh && speedKmh <= maxKmh;
+}
+
 static int Adas_AcceptCan(AdasInputs *in, uint16_t id, uint8_t dlc,
                    const uint8_t data[8], uint32_t receivedAtMs)
 {
@@ -279,15 +298,7 @@ static int Adas_AcceptCan(AdasInputs *in, uint16_t id, uint8_t dlc,
         in->modeAtMs = receivedAtMs;
         return 1;
     case ADAS_CAN_SPEED:
-        if (dlc != 2U || data[1] > ADAS_SPEED_MAX_KMH) return 0;
-        /* Both bytes come from one encoder. Check their shared calibration,
-         * allowing rounding of both encodings. This is not independent sensing. */
-        {
-            uint32_t derived = ((uint32_t)data[0] * ADAS_RPM_BYTE_STEP * ADAS_SPEED_MAX_KMH
-                                + ADAS_RPM_AT_MAX_SPEED / 2U) / ADAS_RPM_AT_MAX_SPEED;
-            if (derived > ADAS_SPEED_MAX_KMH) derived = ADAS_SPEED_MAX_KMH;
-            if (derived > (uint32_t)data[1] + 2U || (uint32_t)data[1] > derived + 2U) return 0;
-        }
+        if (dlc != 2U || !Adas_SpeedMatchesRpm(data[0], data[1])) return 0;
         in->rpmByte = data[0];
         in->speedKmh = data[1];
         in->speedSeen = 1U;
@@ -331,8 +342,9 @@ static void Adas_EncodeSonar(const AdasInputs *in, uint32_t nowMs, uint8_t data[
 
 static void Adas_EncodeTarget(const AdasOutput *out, uint8_t data[2])
 {
-    uint32_t rpm = (uint32_t)out->targetKmh * ADAS_RPM_AT_MAX_SPEED / ADAS_SPEED_MAX_KMH;
-    data[0] = (uint8_t)((rpm + ADAS_RPM_BYTE_STEP / 2U) / ADAS_RPM_BYTE_STEP);
+    const uint32_t divisor = ADAS_SPEED_MAX_KMH * ADAS_RPM_BYTE_STEP;
+    uint32_t rpmByte = ((uint32_t)out->targetKmh * ADAS_RPM_AT_MAX_SPEED + divisor / 2U) / divisor;
+    data[0] = (uint8_t)(rpmByte > UINT8_MAX ? UINT8_MAX : rpmByte);
     data[1] = out->targetKmh;
 }
 
@@ -455,8 +467,6 @@ static void StepCc(AdasController *s, const AdasInputs *in, uint32_t now,
     if (s->cc == CC_OFF || s->cc == CC_STANDBY) {
         s->cc = CC_STANDBY;
         if (in->speedKmh < ADAS_CC_MIN_KMH || in->speedKmh > ADAS_CC_MAX_KMH) {
-            s->ccBlocked = 1U; s->cc = CC_SUSPENDED;
-            s->blockedReason = ADAS_SET_SPEED_RANGE;
             out->reason = ADAS_SET_SPEED_RANGE;
             return;
         }
@@ -497,6 +507,10 @@ static void StepAcc(AdasController *s, const AdasInputs *in, uint32_t now,
 
     if (s->acc == ACC_OFF || s->acc == ACC_STANDBY) {
         s->acc = ACC_STANDBY;
+        if (in->speedKmh < ADAS_ACC_MIN_SET_KMH) {
+            out->reason = ADAS_SET_SPEED_RANGE;
+            return;
+        }
         s->setKmh = LimitSpeed(in->speedKmh, ADAS_ACC_MIN_SET_KMH, ADAS_ACC_MAX_KMH);
         s->pedalBaseline = in->pedalPct;
         s->rampMilliKmh = (int32_t)in->speedKmh * 1000;
@@ -586,8 +600,8 @@ static void Adas_Step(AdasController *s, const AdasInputs *in, uint32_t nowMs, A
     if (s->aeb == AEB_FAULT) out->flags |= ADAS_FLAG_FAULT;
     if (s->aeb == AEB_BRAKING || s->aeb == AEB_RECOVERY) {
         s->ccBlocked = 1U; s->accBlocked = 1U; s->blockedReason = ADAS_AEB_INTERVENTION;
-        if (selected == ADAS_MODE_CC) s->cc = CC_SUSPENDED;
-        if (selected == ADAS_MODE_ACC) s->acc = ACC_SUSPENDED;
+        s->cc = selected == ADAS_MODE_CC ? CC_SUSPENDED : CC_OFF;
+        s->acc = selected == ADAS_MODE_ACC ? ACC_SUSPENDED : ACC_OFF;
         out->reason = ADAS_AEB_INTERVENTION;
         out->flags |= ADAS_FLAG_INHIBIT;
         out->brake = s->aeb == AEB_BRAKING;
@@ -598,20 +612,38 @@ static void Adas_Step(AdasController *s, const AdasInputs *in, uint32_t nowMs, A
     }
     if (selected == 0U) {
         s->cc = CC_OFF; s->acc = ACC_OFF; s->clearTiming = 0U;
+        s->setKmh = 0U;
         s->accBrakeLatched = 0U;
         if (fault != ADAS_OK) {
-            out->flags |= ADAS_FLAG_FAULT | ADAS_FLAG_INHIBIT; out->reason = (uint8_t)fault;
+            /* Driver controls propulsion. AEB intervention takes precedence above. */
+            out->flags |= ADAS_FLAG_FAULT; out->reason = (uint8_t)fault;
         } else if (!brakeEvent) {
             /* An OFF state held through pedal release is an explicit re-arm. */
             s->ccBlocked = 0U; s->accBlocked = 0U;
+            if (s->aeb == AEB_FAULT && !frontValid) out->reason = ADAS_BAD_FRONT;
         }
         goto done;
     }
     if ((selected == ADAS_MODE_ACC || (in->mode & ADAS_MODE_AEB) != 0U) && !frontValid && fault == ADAS_OK)
         fault = ADAS_BAD_FRONT;
-    if (selected == ADAS_MODE_CC) { s->acc = ACC_OFF; s->accBrakeLatched = 0U; }
+    if (selected == ADAS_MODE_CC) {
+        s->acc = ACC_OFF; s->accBrakeLatched = 0U; s->clearTiming = 0U;
+    }
     else s->cc = CC_OFF;
     if (fault != ADAS_OK) {
+        /* No automatic start when a missing input returns. Show the unmet
+         * condition while parked in standby; a new OFF/ON selection re-arms.
+         * A fault DURING control still revokes authority and latches below. */
+        int waiting = selected == ADAS_MODE_CC ? s->cc <= CC_STANDBY : s->acc <= ACC_STANDBY;
+        int missing = fault == ADAS_BAD_FRONT || fault == ADAS_STALE_DRIVER || fault == ADAS_STALE_SPEED;
+        if (waiting && missing && !brakeEvent && s->haveOff) {
+            if (selected == ADAS_MODE_CC) { s->cc = CC_STANDBY; s->ccBlocked = 1U; }
+            else { s->acc = ACC_STANDBY; s->accBlocked = 1U; }
+            s->blockedReason = ADAS_WAIT_OFF;
+            out->flags |= ADAS_FLAG_FAULT;
+            out->reason = (uint8_t)fault;
+            goto done;
+        }
         s->ccBlocked = 1U; s->accBlocked = 1U; s->blockedReason = fault;
         if (selected == ADAS_MODE_CC) s->cc = CC_FAULT; else s->acc = ACC_FAULT;
         out->flags |= ADAS_FLAG_FAULT | ADAS_FLAG_INHIBIT;
@@ -638,7 +670,7 @@ done:
     if (selected == ADAS_MODE_ACC && s->acc == ACC_FAULT && s->accBrakeLatched) out->brake = 1U;
     if (out->brake || (out->flags & ADAS_FLAG_INHIBIT)) out->targetKmh = 0U;
     out->cc = (uint8_t)s->cc; out->acc = (uint8_t)s->acc; out->aeb = (uint8_t)s->aeb;
-    out->setKmh = s->setKmh;
+    out->setKmh = (s->cc == CC_STANDBY || s->acc == ACC_STANDBY) ? 0U : s->setKmh;
 }
 
 /* Echo edge capture and thread-side range filtering. */
@@ -1372,7 +1404,8 @@ void StartSonarTask(void const * argument)
         capture.phase = SONAR_IDLE;
         taskEXIT_CRITICAL();
         Sonar_Process(&filters[sensor], complete, width, measuredAt, &range);
-        if (!complete) ++adasDiagnostics.sonarTimeouts[sensor];
+        if (!armed) ++adasDiagnostics.sonarStuckHigh[sensor];
+        else if (!complete) ++adasDiagnostics.sonarTimeouts[sensor];
         else if (!range.valid) ++adasDiagnostics.sonarRejected[sensor];
         taskENTER_CRITICAL();
         inputs.range[sensor] = range;
