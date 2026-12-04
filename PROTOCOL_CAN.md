@@ -35,7 +35,7 @@ Timer của mô hình tính từ lúc phát lệnh STOP theo yêu cầu thiết 
 
 ## CC
 
-Chỉ cho phép chốt khi tốc độ từ 30 km/h trở lên. Tốc độ và PWM hiện tại được ghi nhận một lần khi chọn CC. Ga thấp hơn mức giữ tốc độ vẫn giữ CC. Khi yêu cầu duty từ bàn đạp vượt mốc chốt hơn 5 điểm phần trăm, CC hủy và trả quyền về ga. Mốc chốt lấy lớn hơn giữa duty đang áp dụng và duty bàn đạp tại lúc chọn để dung sai việc nhấn nút khi PWM còn đang tăng. Giới hạn 5 điểm thực hiện ý dung sai chân ga nhẹ trong ghi chú của bản vẽ.
+BCM chỉ chấp nhận nút CC khi mẫu 021 còn mới dưới 300 ms và tốc độ từ 30 km/h trở lên. Nếu dưới ngưỡng, 050 không bật bit CC. ADAS cũng kiểm tra ngưỡng lần nữa trước khi chốt. Tốc độ và PWM hiện tại được ghi nhận một lần khi chọn CC. Ga thấp hơn mức giữ tốc độ vẫn giữ CC. Khi yêu cầu duty từ bàn đạp vượt mốc chốt hơn 5 điểm phần trăm, CC hủy và trả quyền về ga. Mốc chốt lấy lớn hơn giữa duty đang áp dụng và duty bàn đạp tại lúc chọn để dung sai việc nhấn nút khi PWM còn đang tăng. Giới hạn 5 điểm thực hiện ý dung sai chân ga nhẹ trong ghi chú của bản vẽ.
 
 CC đã hủy sẽ cần nhấn nút lại, không tự tiếp tục khi nhả ga. Phanh chân và AEB cũng hủy CC. Chọn CC khi dưới 30 km/h báo SPEED RANGE và cần tắt/chọn lại. CC giữ tốc độ độc lập với cảm biến trước, đồng thời AEB có thể báo thiếu cảm biến.
 
@@ -61,38 +61,42 @@ ACC tự STOP ở dưới 20 cm vẫn giữ lựa chọn ACC. BCM chỉ hủy th
 
 ## Giao thức CAN
 
-CAN chuẩn 11 bit, 125 kbit/s. Bỏ 022 và 023. 020 quyết định nguồn điều khiển động cơ. 051 phục vụ hiển thị và báo hủy lựa chọn về BCM, không tham gia cấp quyền cho ECM.
+CAN chuẩn 11 bit, 125 kbit/s. Giữ 020 và 021 đúng hai byte RPM/10 và km/h. Bỏ 022 và 023. Thông tin ADC ga, duty và phanh chân được gộp vào 070 trạng thái ECM. 051 phục vụ hiển thị và báo hủy lựa chọn về BCM, không tham gia cấp quyền cho ECM.
 
 | ID | Phát → nhận | DLC | Nội dung |
 |---|---|---:|---|
 | 010 | ADAS → ECM, BCM, Cluster | 1 | Phanh tự động 0/1, gồm ACC STOP/HOLD và AEB |
 | 011 | ECM → BCM, Cluster | 1 | Phanh tổng hợp đang áp dụng |
-| 020 | ADAS → ECM | 3 | RPM mục tiêu/10, km/h mục tiêu, control |
-| 021 | ECM → ADAS, BCM, Cluster | 8 | RPM/10, km/h, ga %, phanh chân, ADC thấp, ADC cao, duty áp dụng %, duty ga yêu cầu % |
+| 020 | ADAS → ECM | 2 | RPM mục tiêu/10, km/h mục tiêu; FF FF trả quyền về ga |
+| 021 | ECM → ADAS, BCM, Cluster | 2 | RPM encoder/10, km/h mô phỏng |
 | 030 | ADAS → BCM, Cluster | 6 | Mức/cm trái, mức/cm trước, mức/cm phải |
 | 040 | ECM → Cluster | 1 | Góc lái có dấu −45…45°, 80 hex khi thiếu mẫu |
 | 050 | BCM → ADAS, ECM, Cluster | 1 | Bit 0 ACC, bit 1 CC, bit 2 AEB |
-| 051 | ADAS → BCM, Cluster | 8 | Version=3, CC, ACC, AEB, flags, tốc độ đặt, mục tiêu, lý do |
+| 051 | ADAS → BCM, Cluster | 8 | Version=4, CC, ACC, AEB, flags, tốc độ đặt, mục tiêu, lý do |
 | 060 | BCM → Cluster | 1 | Bit 0 trái, bit 1 hazard, bit 2 phải |
-| 070 | ECM → Cluster | 2 | Nhiên liệu %, nhiệt độ nước °C |
+| 070 | ECM → ADAS, BCM, Cluster | 8 | Nhiên liệu %, nhiệt độ °C, ADC ga thấp/cao, phanh chân, duty %, duty ga %, flags |
 
-021 phát 50 ms và khi đổi phanh chân. ADC 12 bit ghép little endian, FFFF khi lỗi. Byte ga và duty yêu cầu dùng FF khi ADC lỗi. Cặp RPM/km/h FF FF khi encoder lỗi, nhưng phanh chân vẫn có hiệu lực. 020/010 phát 50 ms và khi đổi quyền/phanh. 051/030 phát 100 ms. ADAS yêu cầu 021 đủ 8 byte để thực hiện đầy đủ CC/HOLD. ECM FORMAT cho biết firmware các node chưa cùng định dạng.
+021 phát mỗi 50 ms. Hai byte đầu luôn là RPM encoder/10 và km/h do ECM quy đổi từ mốc 270 RPM → 240 km/h. Ví dụ 208 RPM thực cho 021#15B9, hiển thị 210 RPM và 185 km/h sau lượng tử hóa. Encoder thiếu mẫu dùng cặp FF FF.
 
-Control trong 020 dùng 00 cho ga, 01 cho ACC, 02 cho CC, 80 cho ngắt lực kéo toàn cục, 81 cho ACC STOP/HOLD hoặc lỗi và 82 cho CC lỗi. Lệnh ga/ngắt lực kéo có hai byte đầu bằng 00 00. 050 OFF hủy lựa chọn tương ứng. Lệnh tự điều khiển quá hạn 500 ms ngắt PWM; lệnh đến muộn không tự khởi động lại trước OFF hoặc thông điệp trả quyền hợp lệ.
+070 phát mỗi 50 ms cho đầu vào điều khiển. Hai byte nhiên liệu/nhiệt độ được cache và cập nhật danh định 500 ms. ADC ga 12 bit ghép little endian ở byte 2–3, dùng FFFF khi lỗi. Byte 4 phanh chân là 0/1, byte 5 là duty đang áp dụng, byte 6 là duty ga yêu cầu. Flags byte 7 dùng bit 0 ADC hợp lệ, bit 1 encoder mới, bit 2 phanh chân hợp lệ. ADC lỗi không che mất phanh chân. Những trường này phục vụ đúng ngưỡng tăng ADC 50 count của HOLD và so duty khi hủy CC.
 
-021#15B9260040064040 là một ví dụ cấu trúc, không phải giá trị hiệu chuẩn bắt buộc. Hai byte đầu 15 B9 biểu diễn khoảng 210 RPM và 185 km/h sau lượng tử hóa. ADC 0640 hex bằng 1600. Hai duty được đọc theo số phần trăm. km/h luôn do ECM quy đổi từ encoder theo mốc 270 RPM → 240 km/h. Với 208 RPM thực, hai byte đầu là 15 B9.
+020 chỉ mang hai byte. FF FF trả quyền về ADC ga. 00 00 là mục tiêu dừng khi đang chọn CC/ACC. Các cặp hợp lệ khác là mục tiêu tự điều khiển, ECM lấy km/h ở byte 1. 050 quyết định đang chọn CC hay ACC và OFF hủy ngay. Chỉ chọn ON mà chưa có mục tiêu hợp lệ sẽ tiếp tục dùng ga. Lệnh tự điều khiển quá hạn 500 ms ngắt PWM; lệnh đến muộn không tự khởi động lại trước OFF hoặc thông điệp trả quyền hợp lệ.
 
-Trong 051, các enum giữ số đã dùng để giảm thay đổi giao diện. CC 0 OFF, 1 STANDBY, 2 ACTIVE, 4 CANCELLED, 5 FAULT. ACC 0 OFF, 1 STANDBY, 2 FREE, 3 CRAWL, 6 STOP, 7 HOLD, 8 CANCELLED, 9 FAULT. AEB 0 OFF, 1 MONITOR, 2 WARNING, 3 BRAKING, 4 RECOVERY, 5 FAULT. Lý do 9 nay là DRIVER ACCEL, 10 SPEED RANGE và 13 ECM FORMAT.
+Phanh 010 được ưu tiên độc lập với mục tiêu 020. AEB giữ 010 bật xuyên suốt BRAKING và RECOVERY, kể cả khi BCM đã hủy lựa chọn CC/ACC. Chỉ nhả sau khi đủ điều kiện phục hồi. 020 FF FF không nhả một lệnh phanh đang khóa.
+
+010/020 phát mỗi 50 ms và khi đổi phanh/quyền điều khiển. 051/030 phát mỗi 100 ms. Thiếu đầu vào vẫn có các khung heartbeat lỗi, không ngừng toàn bộ TX. ADAS mới yêu cầu 021 DLC 2 và 070 DLC 8. ECM FORMAT cho biết firmware chưa đồng bộ.
+
+Trong 051, các enum giữ số đã dùng để giảm thay đổi giao diện. CC 0 OFF, 1 STANDBY, 2 ACTIVE, 4 CANCELLED, 5 FAULT. ACC 0 OFF, 1 STANDBY, 2 FREE, 3 CRAWL, 6 STOP, 7 HOLD, 8 CANCELLED, 9 FAULT. AEB 0 OFF, 1 MONITOR, 2 WARNING, 3 BRAKING, 4 RECOVERY, 5 FAULT. Lý do 9 nay là DRIVER ACCEL, 10 SPEED RANGE, 13 ECM FORMAT và 14 STARTUP.
 
 ## Kiểm tra trên mô hình
 
 Nạp đồng bộ ba firmware và build/deploy Cluster. Chân CubeMX và cấu hình task vẫn theo project hiện có. Thay đổi nằm trong USER CODE. Theo dõi các frame với lệnh sau.
 
 ~~~sh
-candump -tz can0,010:7FF,011:7FF,020:7FF,021:7FF,030:7FF,050:7FF,051:7FF
+candump -tz can0,010:7FF,011:7FF,020:7FF,021:7FF,030:7FF,050:7FF,051:7FF,070:7FF
 ~~~
 
-1. CC/ACC OFF, thử ga và góc lái. 021 phải có DLC 8. Khi ga hợp lệ, ADC và hai duty phải có ý nghĩa.
+1. CC/ACC OFF, thử ga và góc lái. 021 phải có DLC 2, 070 có DLC 8. ADC và hai duty nằm trong 070.
 2. Tạo tốc độ trên 30 km/h, chọn CC, nhả ga. Mục tiêu 020 giữ giá trị lúc chọn. Tăng ga hơn ngưỡng duty chốt để xác nhận CC hủy; nhả ga không tự bật lại.
 3. Chọn ACC với vật trước 60 cm, xác nhận mục tiêu 50 km/h. Đưa vật tới 30 cm để thấy mục tiêu 30 km/h. Đưa tới 15 cm để thấy STOP, mục tiêu 0 và đèn phanh.
 4. Trả vật về 30 cm trước 3 giây để tự đi lại. Lặp lại và giữ 15 cm trên 3 giây để vào HOLD. Di chuyển vật ra nhưng giữ ga như cũ phải tiếp tục HOLD. Nhả rồi tăng ga hơn 50 ADC để xác nhận đi lại.
@@ -107,4 +111,19 @@ Bosch mô tả ACC Stop & Go có thể đi chậm, dừng hẳn và yêu cầu t
 - [Bosch Adaptive Cruise Control](https://www.bosch-mobility.com/en/solutions/assistance-systems/adaptive-cruise-control/)
 - [Volvo XC60 Queue Assist](https://www.volvocars.com/en-ca/support/car/xc60/14w46/article/3ba5e843aab4cfe4c0a801e8008db80c_973e6b16aab653a6c0a801e800305c83_61031d4daa3e5dfec0a801e80191576e/)
 
-Kiểm thử thực thi hàm nguồn đạt 81.183 trường hợp ADAS và 50.026 trường hợp liên thông ECM–ADAS. Các bài thử gồm biên 10/20/50 cm, mốc STOP 2.999/3.000 ms, ADC tăng 50/51 count, CC ga vượt 5/6 điểm duty, hủy AEB, mất dữ liệu và khởi động sau nhả phanh. Ba firmware đã liên kết cho Cortex-M3 trong giới hạn 64 KiB Flash/20 KiB RAM. BCM và C++ Cluster có bộ kiểm thử riêng; component trạng thái QML đã kiểm tra bằng Qt 5.15.2. Chưa có kết quả chạy thời gian thực trên mô hình của người dùng.
+Kiểm thử thực thi hàm nguồn đạt 81.425 trường hợp ADAS và 50.029 trường hợp liên thông ECM–ADAS. Các bài thử gồm biên 10/20/50 cm, mốc STOP 2.999/3.000 ms, ADC tăng 50/51 count, CC ga vượt 5/6 điểm duty, hủy AEB, mất dữ liệu và khởi động sau nhả phanh. Ba firmware đã liên kết cho Cortex-M3 trong giới hạn 64 KiB Flash/20 KiB RAM. BCM và C++ Cluster có bộ kiểm thử riêng; component trạng thái QML đã kiểm tra bằng Qt 5.15.2. Chưa có kết quả chạy thời gian thực trên mô hình của người dùng.
+
+## Khi không thấy gói ADAS
+
+Đoạn log người dùng xác nhận không lọc ID chỉ có ECM/BCM và không có 010/020/030/051. Đó là thiếu thông tin phát từ node ADAS, cần kiểm tra khởi động hoặc đường CAN trước khi kết luận FSM sai.
+
+- Cluster hiển thị REQUESTED tối đa 500 ms khi chờ trạng thái lần đầu. Không nhận 051 thì hiển thị ADAS OFFLINE. REQUESTED không có nghĩa CC/ACC đã hoạt động.
+- Nếu CAN còn dùng được nhưng kiểm tra khởi động thất bại, ADAS phát 051 dạng 04 00 00 05 20 XX 00 0E mỗi 100 ms. XX là startupError. Màn hình hiện FAULT · STARTUP.
+- startupError 1 là cấu hình clock/timer/RTOS không phù hợp, 2 là IRQ bắt buộc chưa được bật, 3 là lỗi tạo đối tượng/task hoặc scheduler, 4 là lỗi HAL khi chuẩn bị/chạy ngoại vi.
+- Khi không có cả khung STARTUP, xem trong Keil adasDiagnostics.startupError, ready, controlCycles, txSubmitted và hcan.ErrorCode. Kiểm tra board đã chạy đúng firmware, nguồn transceiver và dây PB8 RX/PB9 TX. Chưa có bằng chứng phân biệt lỗi firmware khởi động với mất kết nối CAN trên board của người dùng.
+
+Phần USER CODE chuẩn hóa CAN PB8/PB9 và priority IRQ về mức 5. IRQ chưa được CubeMX bật sẽ báo startupError 2 để kiểm tra handler, không tự bật một vector có thể chưa được sinh. Chẩn đoán lỗi dùng polling theo DWT sau khi dừng task/IRQ, không dùng delay phụ thuộc tick đã tắt.
+
+Thay đổi v4 đã được kiểm thử bằng hàm RX/control/TX thực trên máy tính và liên kết Cortex-M3. Các ngưỡng FSM và PI của v3 được giữ. Chưa có phép đo CAN/PWM/stack trên board để xác nhận đã khắc phục hoàn toàn việc node ADAS không phát.
+
+CAN TX và SCE là IRQ tùy chọn: task TX thăm dò mailbox mỗi 5 ms, task điều khiển kiểm tra bus-off từ ESR. Không bật hai IRQ này không còn làm toàn node dừng khởi động. RX0, TIM2 và các EXTI Echo là IRQ bắt buộc của cấu hình này. Các kiểm thử v4 thực thi cả task TX bình thường khi thiếu đầu vào và vòng chẩn đoán khởi động, ngoài bộ FSM và kiểm tra chuyển quyền.

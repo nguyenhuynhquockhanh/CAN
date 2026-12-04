@@ -26,7 +26,7 @@ typedef enum { ADAS_OK, ADAS_WAIT_OFF, ADAS_BAD_MODE, ADAS_STALE_MODE,
                ADAS_STALE_SPEED, ADAS_STALE_DRIVER, ADAS_BAD_FRONT,
                ADAS_DRIVER_BRAKE, ADAS_AEB_INTERVENTION, ADAS_DRIVER_ACCEL,
                ADAS_SET_SPEED_RANGE, ADAS_TRANSPORT_FAULT, ADAS_TASK_FAULT,
-               ADAS_ECM_FORMAT } AdasReason;
+               ADAS_ECM_FORMAT, ADAS_STARTUP_FAULT } AdasReason;
 
 enum { ADAS_FLAG_AUTHORITY = 1U, ADAS_FLAG_INHIBIT = 2U, ADAS_FLAG_WARNING = 4U,
        ADAS_FLAG_HOLD = 8U, ADAS_FLAG_OVERRIDE = 16U, ADAS_FLAG_FAULT = 32U };
@@ -104,11 +104,13 @@ typedef struct {
 #define ADAS_CAN_BRAKE          0x010U
 #define ADAS_CAN_ECM_BRAKE      0x011U
 #define ADAS_CAN_TARGET         0x020U
-#define ADAS_CAN_SPEED          0x021U  /* Same measured motion as the cluster. */
+#define ADAS_CAN_SPEED          0x021U  /* Two-byte measured RPM and km/h. */
+#define ADAS_CAN_ECM_STATUS     0x070U  /* Environment plus driver/safety feedback. */
 #define ADAS_CAN_SONAR          0x030U
 #define ADAS_CAN_MODE           0x050U
 #define ADAS_CAN_STATUS         0x051U
-#define ADAS_PROTOCOL_VERSION   3U
+#define ADAS_PROTOCOL_VERSION   4U
+#define ADAS_PEDAL_IDLE_ADC     120U
 
 #define ADAS_MODE_ACC           0x01U
 #define ADAS_MODE_CC            0x02U
@@ -264,36 +266,34 @@ static int Adas_AcceptCan(AdasInputs *in, uint16_t id, uint8_t dlc,
         in->modeAtMs = receivedAtMs;
         return 1;
     case ADAS_CAN_SPEED:
-        /* One 021 carries all feedback. Braking remains observable when the
-         * encoder or analog channels report unavailable data. */
-        if (dlc == 2U || dlc == 4U) {
-            in->legacyFeedback = 1U;
-            in->speedSeen = 0U;
-            in->driverSeen = 0U;
+        if (dlc != 2U || (data[1] > ADAS_SPEED_MAX_KMH && data[1] != ADAS_WIRE_INVALID))
             return 0;
-        }
-        if (dlc != 8U || (data[2] > 100U && data[2] != ADAS_WIRE_INVALID) ||
-            data[3] > 1U || (data[1] > ADAS_SPEED_MAX_KMH && data[1] != ADAS_WIRE_INVALID) ||
-            (data[6] > 100U && data[6] != ADAS_WIRE_INVALID) ||
-            (data[7] > 100U && data[7] != ADAS_WIRE_INVALID)) return 0;
+        in->rpmByte = data[0];
+        in->speedKmh = data[1];
+        in->speedSeen = data[1] <= ADAS_SPEED_MAX_KMH;
+        if (in->speedSeen) in->speedAtMs = receivedAtMs;
+        return 1;
+    case ADAS_CAN_ECM_STATUS:
+        if (dlc != 8U) { in->legacyFeedback = 1U; return 0; }
+        if (data[4] > 1U || (data[7] & 0xF8U) ||
+            (data[5] > 100U && data[5] != ADAS_WIRE_INVALID) ||
+            (data[6] > 100U && data[6] != ADAS_WIRE_INVALID)) return 0;
         {
-            uint16_t adc = (uint16_t)data[4] | ((uint16_t)data[5] << 8);
+            uint16_t adc = (uint16_t)data[2] | ((uint16_t)data[3] << 8);
             if (adc > 4095U && adc != UINT16_MAX) return 0;
             in->legacyFeedback = 0U;
-            if (data[3] != 0U && (!in->driverSeen || !in->pedalBrake)) ++in->brakePressSeq;
-            in->pedalPct = data[2];
-            in->pedalBrake = data[3];
+            if (data[7] & 4U) {
+                if (data[4] && (!in->driverSeen || !in->pedalBrake)) ++in->brakePressSeq;
+                in->pedalBrake = data[4];
+            }
             in->pedalAdc = adc;
-            in->appliedDutyPct = data[6];
-            in->driverDutyPct = data[7];
-            in->driverValid = data[2] <= 100U && adc <= 4095U &&
-                              data[6] <= 100U && data[7] <= 100U;
+            in->pedalPct = adc <= 4095U ? (uint8_t)((uint32_t)adc * 100U / 4095U) : ADAS_WIRE_INVALID;
+            in->appliedDutyPct = data[5];
+            in->driverDutyPct = data[6];
+            in->driverValid = (data[7] & 5U) == 5U && adc <= 4095U &&
+                              data[5] <= 100U && data[6] <= 100U;
             in->driverSeen = 1U;
             in->driverAtMs = receivedAtMs;
-            if (data[1] <= ADAS_SPEED_MAX_KMH) {
-                in->rpmByte = data[0]; in->speedKmh = data[1];
-                in->speedSeen = 1U; in->speedAtMs = receivedAtMs;
-            } else in->speedSeen = 0U;
         }
         return 1;
     default:
@@ -324,18 +324,21 @@ static void Adas_EncodeSonar(const AdasInputs *in, uint32_t nowMs, uint8_t data[
     }
 }
 
-static void Adas_EncodeTarget(const AdasOutput *out, uint8_t data[3])
+static void Adas_EncodeTarget(const AdasOutput *out, uint8_t data[2])
 {
     const uint32_t divisor = ADAS_SPEED_MAX_KMH * ADAS_RPM_BYTE_STEP;
     uint32_t rpmByte;
-    /* The command is self-contained. 051 is display telemetry only.
-     * 0 = driver's pedal, 1/2 = ACC/CC target, bit 7 = stop propulsion. */
-    data[2] = out->cc != CC_OFF ? ADAS_MODE_CC : out->acc != ACC_OFF ? ADAS_MODE_ACC : 0U;
-    if (out->brake || (out->flags & ADAS_FLAG_INHIBIT)) data[2] |= 0x80U;
-    else if (!(out->flags & ADAS_FLAG_AUTHORITY)) data[2] = 0U;
-    data[1] = data[2] != 0U && !(data[2] & 0x80U) ? out->targetKmh : 0U;
-    rpmByte = ((uint32_t)data[1] * ADAS_RPM_AT_MAX_SPEED + divisor / 2U) / divisor;
-    data[0] = (uint8_t)(rpmByte > UINT8_MAX ? UINT8_MAX : rpmByte);
+    if (out->brake || (out->flags & ADAS_FLAG_INHIBIT)) {
+        data[0] = 0U; data[1] = 0U;
+    } else if (!(out->flags & ADAS_FLAG_AUTHORITY)) {
+        /* FF FF explicitly hands propulsion back to the local pedal.
+         * 00 00 remains a real zero-speed automatic command. */
+        data[0] = ADAS_WIRE_INVALID; data[1] = ADAS_WIRE_INVALID;
+    } else {
+        data[1] = out->targetKmh;
+        rpmByte = ((uint32_t)data[1] * ADAS_RPM_AT_MAX_SPEED + divisor / 2U) / divisor;
+        data[0] = (uint8_t)(rpmByte > UINT8_MAX ? UINT8_MAX : rpmByte);
+    }
 }
 
 static void Adas_EncodeStatus(const AdasOutput *out, uint8_t data[8])
@@ -383,7 +386,7 @@ static void StepAeb(AdasController *s, const AdasInputs *in, uint32_t now,
          * Require a clear path plus release of the driver's accelerator. */
         if (fault == ADAS_OK && frontValid && s->clearCount >= ADAS_AEB_CLEAR_SAMPLES &&
             now - s->aebAtMs >= ADAS_AEB_MIN_HOLD_MS && in->speedKmh <= ADAS_STOP_SPEED_KMH &&
-            (in->pedalPct <= 2U || in->pedalBrake != 0U)) {
+            (in->pedalAdc <= ADAS_PEDAL_IDLE_ADC || in->pedalBrake != 0U)) {
             s->aeb = AEB_RECOVERY; s->recoveryAtMs = now;
         }
         return;
@@ -508,7 +511,7 @@ static void Adas_Step(AdasController *s, const AdasInputs *in, uint32_t nowMs, A
         s->acc = selected == ADAS_MODE_ACC ? ACC_SUSPENDED : ACC_OFF;
         out->reason = ADAS_AEB_INTERVENTION;
         out->flags |= ADAS_FLAG_INHIBIT;
-        out->brake = s->aeb == AEB_BRAKING;
+        out->brake = 1U; /* Hold the independent brake through AEB recovery. */
         goto done;
     }
     if (brakeEvent) {
@@ -715,16 +718,49 @@ static int Send(uint16_t id, uint8_t dlc, const uint8_t *payload)
 
 static void Adas_Fail(uint8_t code)
 {
+    uint8_t status[8] = {ADAS_PROTOCOL_VERSION, CC_OFF, ACC_OFF, AEB_FAULT,
+                         ADAS_FLAG_FAULT, code, 0U, ADAS_STARTUP_FAULT};
+    uint32_t period = SystemCoreClock / 10U;
+    uint32_t last;
     adasDiagnostics.startupError = code;
-    Error_Handler();
+    adasDiagnostics.ready = 0U;
+    /* Startup faults are observable on the existing status ID if the CAN
+     * clock/peripheral can still operate. Do not issue a brake or drive command. */
+    if (hcan.Instance == CAN1 && __HAL_RCC_CAN1_IS_CLK_ENABLED()) {
+        uint32_t pclk = HAL_RCC_GetPCLK1Freq();
+        uint32_t divider = pclk / (ADAS_CAN_BITRATE * 4U);
+        CAN1->IER = 0U;
+        if (__get_PRIMASK() == 0U && __get_BASEPRI() == 0U &&
+            divider != 0U && divider <= 1024U && pclk % (ADAS_CAN_BITRATE * 4U) == 0U &&
+            HAL_CAN_GetState(&hcan) != HAL_CAN_STATE_LISTENING) {
+            hcan.Init.Prescaler = divider;
+            hcan.Init.Mode = CAN_MODE_NORMAL;
+            hcan.Init.SyncJumpWidth = CAN_SJW_1TQ;
+            hcan.Init.TimeSeg1 = CAN_BS1_2TQ;
+            hcan.Init.TimeSeg2 = CAN_BS2_1TQ;
+            if (HAL_CAN_Init(&hcan) == HAL_OK) (void)HAL_CAN_Start(&hcan);
+        }
+    }
+    __disable_irq();
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    last = DWT->CYCCNT - period;
+    for (;;) {
+        if ((uint32_t)(DWT->CYCCNT - last) >= period) {
+            last = DWT->CYCCNT;
+            if (hcan.Instance == CAN1 && HAL_CAN_GetState(&hcan) == HAL_CAN_STATE_LISTENING) {
+                if (!Send(ADAS_CAN_STATUS, 8U, status))
+                    (void)HAL_CAN_AbortTxRequest(&hcan, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2);
+            }
+        }
+    }
 }
 
 /* Derive the peripheral prescalers from the actual clock configured in .ioc. */
 static void Adas_PreparePeripherals(void)
 {
     static const IRQn_Type irqs[] = {
-        EXTI1_IRQn, EXTI3_IRQn, EXTI15_10_IRQn,
-        TIM2_IRQn, USB_LP_CAN1_RX0_IRQn, USB_HP_CAN1_TX_IRQn, CAN1_SCE_IRQn
+        EXTI1_IRQn, EXTI3_IRQn, EXTI15_10_IRQn, TIM2_IRQn, USB_LP_CAN1_RX0_IRQn
     };
     const uint32_t pclk1Hz = HAL_RCC_GetPCLK1Freq();
     const uint32_t timerHz = (RCC->CFGR & RCC_CFGR_PPRE1) == RCC_CFGR_PPRE1_DIV1
@@ -745,22 +781,28 @@ static void Adas_PreparePeripherals(void)
         Adas_Fail(1U);
     }
 
-    if (HAL_NVIC_GetPriorityGrouping() != NVIC_PRIORITYGROUP_4) Adas_Fail(2U);
+    /* Establish the documented PB8/PB9 wiring and equal RTOS-safe priorities.
+     * This runs before the scheduler, after CubeMX peripheral initialization. */
+    HAL_NVIC_SetPriorityGrouping(NVIC_PRIORITYGROUP_4);
+    /* TX is polled every 5 ms and bus-off is checked by the control task.
+     * Those two IRQs are optional; never enable an absent vector handler. */
+    if (NVIC_GetEnableIRQ(USB_HP_CAN1_TX_IRQn))
+        HAL_NVIC_SetPriority(USB_HP_CAN1_TX_IRQn, ADAS_IRQ_PRIORITY, 0U);
+    if (NVIC_GetEnableIRQ(CAN1_SCE_IRQn))
+        HAL_NVIC_SetPriority(CAN1_SCE_IRQn, ADAS_IRQ_PRIORITY, 0U);
     for (i = 0U; i < sizeof(irqs) / sizeof(irqs[0]); ++i) {
-        /* Equal priorities prevent TIM2 and EXTI from nesting while updating capture. */
-        if (!NVIC_GetEnableIRQ(irqs[i]) || NVIC_GetPriority(irqs[i]) != ADAS_IRQ_PRIORITY)
-            Adas_Fail(2U);
+        if (!NVIC_GetEnableIRQ(irqs[i])) Adas_Fail(2U);
+        HAL_NVIC_SetPriority(irqs[i], ADAS_IRQ_PRIORITY, 0U);
     }
-
-    /* GPIO and AFIO remain owned by CubeMX's HAL_CAN_MspInit. */
-    if (!__HAL_RCC_AFIO_IS_CLK_ENABLED() || !__HAL_RCC_GPIOB_IS_CLK_ENABLED() ||
-        (AFIO->MAPR & AFIO_MAPR_CAN_REMAP) != AFIO_MAPR_CAN_REMAP_REMAP2 ||
-        (GPIOB->CRH & GPIO_CRH_MODE8) != 0U ||
-        ((GPIOB->CRH & GPIO_CRH_CNF8) != GPIO_CRH_CNF8_0 &&
-         (GPIOB->CRH & GPIO_CRH_CNF8) != GPIO_CRH_CNF8_1) ||
-        (GPIOB->CRH & GPIO_CRH_CNF9) != GPIO_CRH_CNF9_1 ||
-        (GPIOB->CRH & GPIO_CRH_MODE9) == 0U) {
-        Adas_Fail(5U);
+    {
+        GPIO_InitTypeDef pin = {0};
+        __HAL_RCC_AFIO_CLK_ENABLE();
+        __HAL_RCC_GPIOB_CLK_ENABLE();
+        pin.Pin = GPIO_PIN_8; pin.Mode = GPIO_MODE_INPUT; pin.Pull = GPIO_NOPULL;
+        HAL_GPIO_Init(GPIOB, &pin);
+        pin.Pin = GPIO_PIN_9; pin.Mode = GPIO_MODE_AF_PP; pin.Speed = GPIO_SPEED_FREQ_HIGH;
+        HAL_GPIO_Init(GPIOB, &pin);
+        __HAL_AFIO_REMAP_CAN1_2();
     }
 
     if (hcan.Init.Prescaler != canDivider) {
@@ -1227,12 +1269,16 @@ void StartCanRxTask(void const * argument)
     unsigned batch = 0U;
     (void)argument;
     FilterPair(0U, ADAS_CAN_SPEED, ADAS_CAN_MODE);
+    FilterPair(1U, ADAS_CAN_ECM_STATUS, ADAS_CAN_ECM_STATUS);
     if (HAL_CAN_Start(&hcan) != HAL_OK) Adas_Fail(4U);
     adasDiagnostics.ready = 1U;
-    if (HAL_CAN_ActivateNotification(&hcan, CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO0_OVERRUN |
-                                     CAN_IT_TX_MAILBOX_EMPTY | CAN_IT_BUSOFF | CAN_IT_ERROR |
-                                     CAN_IT_ERROR_PASSIVE | CAN_IT_ERROR_WARNING | CAN_IT_LAST_ERROR_CODE) != HAL_OK) {
-        Adas_Fail(4U);
+    {
+        uint32_t notifications = CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO0_OVERRUN;
+        if (NVIC_GetEnableIRQ(USB_HP_CAN1_TX_IRQn)) notifications |= CAN_IT_TX_MAILBOX_EMPTY;
+        if (NVIC_GetEnableIRQ(CAN1_SCE_IRQn))
+            notifications |= CAN_IT_BUSOFF | CAN_IT_ERROR | CAN_IT_ERROR_PASSIVE |
+                             CAN_IT_ERROR_WARNING | CAN_IT_LAST_ERROR_CODE;
+        if (HAL_CAN_ActivateNotification(&hcan, notifications) != HAL_OK) Adas_Fail(4U);
     }
     for (;;) {
         if (xQueueReceive(rxQueue, &frame, portMAX_DELAY) == pdTRUE) {
@@ -1333,13 +1379,14 @@ void StartCanTxTask(void const * argument)
 {
   /* USER CODE BEGIN StartCanTxTask */
     uint32_t brakeAt = 0U, targetAt = 0U, sonarAt = 0U, statusAt = 0U;
-    uint8_t lastBrake = 0xFFU, lastControl = 0xFFU, lastStatus[8];
+    uint8_t lastBrake = 0xFFU, lastAuthority = 0xFFU, lastStatus[8];
     (void)argument;
     memset(lastStatus, 0xFF, sizeof(lastStatus));
     for (;;) {
         AdasInputs in;
         AdasOutput out;
-        uint8_t target[3], sonar[6], status[8];
+        uint8_t target[2], sonar[6], status[8];
+        uint8_t authority;
         uint32_t controlAt;
         uint32_t now = Snapshot(&in, &out, &controlAt);
         /* Independent TX-side watchdog: never refresh an obsolete authority lease. */
@@ -1350,6 +1397,7 @@ void StartCanTxTask(void const * argument)
             out.reason = ADAS_TASK_FAULT;
             /* Keep an already asserted brake; do not manufacture an emergency brake. */
         }
+        authority = (uint8_t)(out.flags & (ADAS_FLAG_AUTHORITY | ADAS_FLAG_INHIBIT));
         Adas_EncodeTarget(&out, target);
         Adas_EncodeSonar(&in, now, sonar);
         Adas_EncodeStatus(&out, status);
@@ -1360,8 +1408,8 @@ void StartCanTxTask(void const * argument)
                 if (Send(ADAS_CAN_BRAKE, 1U, &out.brake)) { lastBrake = out.brake; brakeAt = now; }
                 else goto wait;
             }
-            if (lastControl != target[2] || now - targetAt >= ADAS_TX_COMMAND_MS) {
-                if (Send(ADAS_CAN_TARGET, 3U, target)) { lastControl = target[2]; targetAt = now; }
+            if (lastAuthority != authority || now - targetAt >= ADAS_TX_COMMAND_MS) {
+                if (Send(ADAS_CAN_TARGET, 2U, target)) { lastAuthority = authority; targetAt = now; }
                 else goto wait;
             }
             if (lastStatus[0] == 0xFFU || now - statusAt >= ADAS_TX_STATUS_MS) {
@@ -1441,8 +1489,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  __disable_irq();
-  while (1) { }
+  Adas_Fail(adasDiagnostics.startupError ? adasDiagnostics.startupError : 4U);
   /* USER CODE END Error_Handler_Debug */
 }
 #ifdef USE_FULL_ASSERT
