@@ -50,7 +50,7 @@ typedef struct
 {
     TickType_t targetAt;
     TickType_t modeAt;
-    uint8_t control;      /* 0 local pedal, 1 ACC, 2 CC, bit 7 inhibits drive. */
+    uint8_t control;      /* Internal source: 0 pedal, 1 ACC, 2 CC. */
     uint8_t speedRequest;
     uint8_t targetValid;
     uint8_t commandLost;
@@ -93,7 +93,6 @@ typedef enum
 #define ECM_CAN_ADAS_TARGET       0x020U
 #define ECM_DRIVER_FEEDBACK_MS    50U
 #define ECM_DRIVER_BRAKE_HOLD_MS  100U
-#define ECM_COMMAND_INHIBIT       0x80U
 #define ECM_CAN_SPEED_STATUS      0x021U /* Cluster: measured RPM and model km/h. */
 #define ECM_CAN_STEERING          0x040U /* Cluster: signed steering position in whole degrees. */
 #define ECM_CAN_ADAS_MODE         0x050U
@@ -375,23 +374,27 @@ static void Ecm_AcceptAdasFrame(const CAN_RxHeaderTypeDef *header, const uint8_t
             break;
 
         case ECM_CAN_ADAS_TARGET:
-            if (header->DLC == 3U && bytes[1] <= ECM_MODEL_SPEED_MAX_KMH &&
-                (bytes[2] == 0U || bytes[2] == 1U || bytes[2] == 2U ||
-                 bytes[2] == 0x80U || bytes[2] == 0x81U || bytes[2] == 0x82U))
+            if (header->DLC != 2U) break;
+            if (bytes[0] == ECM_SENSOR_UNAVAILABLE && bytes[1] == ECM_SENSOR_UNAVAILABLE)
             {
-                uint8_t selected = bytes[2] & ECM_MODE_CRUISE_MASK;
-                if ((adasState.control & ECM_MODE_CRUISE_MASK) && adasState.targetValid &&
+                /* FF FF explicitly returns the pedal. It does not release 010. */
+                adasState.control = 0U;
+                adasState.speedRequest = 0U;
+                adasState.targetValid = 0U;
+                adasState.commandLost = 0U;
+                break;
+            }
+            if (bytes[0] != ECM_SENSOR_UNAVAILABLE && bytes[1] <= ECM_MODEL_SPEED_MAX_KMH)
+            {
+                uint8_t selected = adasState.mode & ECM_MODE_CRUISE_MASK;
+                if (adasState.control && adasState.targetValid &&
                     (TickType_t)(now - adasState.targetAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS))
                     adasState.commandLost = 1U;
-                /* Ignore a delayed ACC/CC command after the driver selected OFF
-                 * or a different mode. The next periodic 020 can authorize it. */
-                if (selected != 0U &&
-                    (adasState.commandLost || selected != (adasState.mode & ECM_MODE_CRUISE_MASK) ||
-                     (TickType_t)(now - adasState.modeAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS))) break;
-                if ((bytes[2] == 0U || (bytes[2] & ECM_COMMAND_INHIBIT)) &&
-                    (bytes[0] != 0U || bytes[1] != 0U)) break;
-                adasState.control = bytes[2];
-                if (bytes[2] == 0U) adasState.commandLost = 0U;
+                /* A target is meaningful only while a fresh mode is selected.
+                 * 00 00 is a zero-speed target, never an instruction to use ADC. */
+                if (!selected || adasState.commandLost ||
+                    (TickType_t)(now - adasState.modeAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS)) break;
+                adasState.control = selected;
                 adasState.speedRequest = bytes[1];
                 adasState.targetAt = now;
                 adasState.targetValid = 1U;
@@ -401,21 +404,21 @@ static void Ecm_AcceptAdasFrame(const CAN_RxHeaderTypeDef *header, const uint8_t
         case ECM_CAN_ADAS_MODE:
             if (header->DLC == 1U && (bytes[0] & 0xF8U) == 0U && (bytes[0] & 3U) != 3U)
             {
-                if ((adasState.control & ECM_MODE_CRUISE_MASK) &&
+                uint8_t oldSelection = adasState.mode & ECM_MODE_CRUISE_MASK;
+                uint8_t newSelection = bytes[0] & ECM_MODE_CRUISE_MASK;
+                if (adasState.control &&
                     (TickType_t)(now - adasState.modeAt) >= ECM_TICKS(ECM_ADAS_TIMEOUT_MS))
                     adasState.commandLost = 1U;
                 adasState.mode = bytes[0];
                 adasState.modeAt = now;
-                if (!(bytes[0] & ECM_MODE_CRUISE_MASK)) adasState.commandLost = 0U;
-                if (!(bytes[0] & ECM_MODE_CRUISE_MASK) &&
-                    (adasState.control & ECM_MODE_CRUISE_MASK))
+                if (newSelection != oldSelection)
                 {
-                    /* OFF returns the pedal immediately. Global AEB inhibit and
-                     * the independent 010 brake latch still take precedence. */
+                    /* OFF or a different selection revokes the previous target.
+                     * Selecting ON alone keeps normal pedal control. */
                     adasState.control = 0U;
                     adasState.targetValid = 0U;
-                    adasState.commandLost = 0U;
                 }
+                if (!newSelection) adasState.commandLost = 0U;
             }
             break;
 
@@ -485,11 +488,10 @@ static uint16_t Ecm_CruiseDuty(uint8_t requestKmh, float actualRpm, TickType_t e
                                    0.0f, (float)ECM_MAX_DUTY) + 0.5f);
 }
 
-/* A single 020 selects local ADC or the ADAS speed target. 051 is display only. */
+/* 020 carries only RPM/kmh. FF FF selects ADC; 051 never gates propulsion. */
 static uint8_t Ecm_AdasAuthority(const EcmAdas *adas, TickType_t now)
 {
     uint8_t selected = adas->control & ECM_MODE_CRUISE_MASK;
-    if (adas->control & ECM_COMMAND_INHIBIT) return 2U;
     if (!selected) return 0U;
     /* Loss of an active command coasts the motor. It must never hand an
      * unattended motor back to a previously held physical throttle. */
@@ -762,80 +764,77 @@ static void Ecm_CanSendTelemetry(uint16_t id, uint8_t length, const uint8_t *byt
 static void Ecm_TelemetryTask(void *argument)
 {
     TickType_t wake = xTaskGetTickCount();
-    TickType_t lastEnv = wake - ECM_TICKS(ECM_ENV_FEEDBACK_MS);
     (void)argument;
-
     for (;;)
     {
         EcmAnalog input;
         TickType_t now;
-        uint8_t frame[2], steering;
-        uint8_t analogFresh;
-
+        uint8_t steering;
         taskENTER_CRITICAL();
         input = analogState;
         now = xTaskGetTickCount();
         taskEXIT_CRITICAL();
-        analogFresh = input.valid != 0U &&
-                      (TickType_t)(now - input.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS);
-
-        steering = analogFresh ? Ecm_SteeringByte(input.steering) : ECM_STEER_UNAVAILABLE;
+        steering = input.valid && (TickType_t)(now - input.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS)
+                   ? Ecm_SteeringByte(input.steering) : ECM_STEER_UNAVAILABLE;
         Ecm_CanSendTelemetry(ECM_CAN_STEERING, 1U, &steering);
-
-        if ((TickType_t)(now - lastEnv) >= ECM_TICKS(ECM_ENV_FEEDBACK_MS))
-        {
-            lastEnv = now;
-            frame[0] = ECM_SENSOR_UNAVAILABLE;
-            frame[1] = ECM_SENSOR_UNAVAILABLE;
-            if (analogFresh)
-            {
-                frame[0] = (uint8_t)Ecm_Scale(input.fuel, ECM_FUEL_EMPTY_ADC, ECM_FUEL_FULL_ADC, 100U);
-                frame[1] = Ecm_CoolantByte(input.coolant);
-            }
-            Ecm_CanSendTelemetry(ECM_CAN_ENVIRONMENT, sizeof(frame), frame);
-        }
-
         vTaskDelayUntil(&wake, ECM_TICKS(ECM_SPEED_FEEDBACK_MS));
     }
 }
 
 static void Ecm_BrakeTxTask(void *argument)
 {
+    uint8_t environment[2] = {ECM_SENSOR_UNAVAILABLE, ECM_SENSOR_UNAVAILABLE};
+    uint8_t environmentValid = 0U;
+    TickType_t environmentAt = 0U;
     (void)argument;
     for (;;)
     {
         EcmAnalog input;
         EcmEncoder speed;
-        uint8_t feedback[8], brake, ok;
+        uint8_t motion[2], status[8], brake, ok, analogFresh, speedFresh;
         uint16_t duty;
         TickType_t now;
         taskENTER_CRITICAL();
         input = analogState;
         speed = encoderState;
-        feedback[3] = driverBrakeStatus;
+        status[4] = driverBrakeStatus;
         brake = brakeStatus;
         duty = appliedDuty;
         taskEXIT_CRITICAL();
         now = xTaskGetTickCount();
-        feedback[0] = feedback[1] = ECM_SENSOR_UNAVAILABLE;
-        if (speed.valid && (TickType_t)(now - speed.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS))
-            Ecm_EncodeSpeed(speed.rpm, feedback);
-        feedback[2] = input.valid &&
-            (TickType_t)(now - input.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS)
-            ? (uint8_t)Ecm_Scale(input.throttle, ECM_THROTTLE_IDLE_ADC, ECM_THROTTLE_FULL_ADC, 100U)
-            : ECM_SENSOR_UNAVAILABLE;
-        feedback[4] = feedback[5] = feedback[7] = ECM_SENSOR_UNAVAILABLE;
-        if (feedback[2] != ECM_SENSOR_UNAVAILABLE) {
-            feedback[4] = (uint8_t)input.throttle;
-            feedback[5] = (uint8_t)(input.throttle >> 8);
-            feedback[7] = (uint8_t)((Ecm_PedalDuty(&input) + 5U) / 10U);
+        analogFresh = input.valid &&
+            (TickType_t)(now - input.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS);
+        speedFresh = speed.valid &&
+            (TickType_t)(now - speed.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS);
+        motion[0] = motion[1] = ECM_SENSOR_UNAVAILABLE;
+        if (speedFresh) Ecm_EncodeSpeed(speed.rpm, motion);
+
+        if (!analogFresh) {
+            environment[0] = environment[1] = ECM_SENSOR_UNAVAILABLE;
+            environmentValid = 0U;
+        } else if (!environmentValid ||
+                   (TickType_t)(now - environmentAt) >= ECM_TICKS(ECM_ENV_FEEDBACK_MS)) {
+            environment[0] = (uint8_t)Ecm_Scale(input.fuel, ECM_FUEL_EMPTY_ADC, ECM_FUEL_FULL_ADC, 100U);
+            environment[1] = Ecm_CoolantByte(input.coolant);
+            environmentAt = now;
+            environmentValid = 1U;
         }
-        feedback[6] = (uint8_t)((duty + 5U) / 10U);
-        /* 021 carries filtered ADC counts for the >50-count HOLD gesture,
-         * applied PWM and pedal demand for the CC cancellation margin.
-         * Physical brake remains available during ADC/encoder faults. */
+        status[0] = environment[0];
+        status[1] = environment[1];
+        status[2] = status[3] = status[6] = ECM_SENSOR_UNAVAILABLE;
+        if (analogFresh) {
+            status[2] = (uint8_t)input.throttle;
+            status[3] = (uint8_t)(input.throttle >> 8);
+            status[6] = (uint8_t)((Ecm_PedalDuty(&input) + 5U) / 10U);
+        }
+        status[5] = (uint8_t)((duty + 5U) / 10U);
+        status[7] = (analogFresh ? 1U : 0U) | (speedFresh ? 2U : 0U) |
+                    (appInterruptsReady ? 4U : 0U);
+        /* Keep 021 as the original two-byte motion frame. Existing 070 also
+         * carries raw driver data needed for CC cancellation and HOLD restart. */
         ok = Ecm_CanSend(ECM_CAN_BRAKE_STATUS, 1U, &brake);
-        if (!Ecm_CanSend(ECM_CAN_SPEED_STATUS, sizeof(feedback), feedback)) ok = 0U;
+        if (!Ecm_CanSend(ECM_CAN_SPEED_STATUS, sizeof(motion), motion)) ok = 0U;
+        if (!Ecm_CanSend(ECM_CAN_ENVIRONMENT, sizeof(status), status)) ok = 0U;
         (void)ulTaskNotifyTake(pdTRUE, ECM_TICKS(ok ? ECM_DRIVER_FEEDBACK_MS : ECM_CAN_RETRY_MS));
     }
 }
