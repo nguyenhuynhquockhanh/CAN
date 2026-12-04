@@ -1,88 +1,110 @@
-# Điều khiển CAN của mô hình bốn node
+# CC, ACC Stop & Go và AEB cho mô hình bốn node
 
-ECM dùng ADC ga khi người lái tự điều khiển. Encoder phản hồi RPM và tốc độ mô phỏng qua 021. Khi bật CC, ADAS chốt tốc độ đó và gửi mục tiêu qua 020. ECM điều khiển PWM theo mục tiêu và phản hồi encoder. Khi tắt CC/ACC hoặc nhường ga, lệnh 020 đưa ECM về ADC ga.
+Bản này thực hiện thiết kế ADAS sáu trang người dùng cung cấp ngày 04/12/2026 và mô tả ACC bổ sung. Các khoảng cách 10, 20, 50 cm và tốc độ 30, 50 km/h là hiệu chuẩn mô hình. Giữ tốc độ dùng phản hồi encoder và PI tại ECM, còn quyết định trạng thái nằm tại ADAS.
 
-Giao thức này gộp thông tin ga thô và phanh chân vào 021, bỏ 022 và 023. Lệnh điều khiển nằm trong 020. Trạng thái 051 phục vụ màn hình.
+## ACC
 
-## Các gói tin
+| Trạng thái | Điều kiện | Mục tiêu và phanh |
+|---|---|---|
+| OFF | Chưa chọn ACC hoặc đã hủy | ECM dùng biến trở ga |
+| ACTIVE / FREE | Khoảng cách trước >50 cm | Mục tiêu 50 km/h |
+| ACTIVE / CRAWL | 20–50 cm, gồm cả hai đầu | Mục tiêu 30 km/h |
+| STOP | Khoảng cách <20 cm | Mục tiêu 0, phanh bật, bắt đầu đếm 3 giây |
+| HOLD | STOP đạt 3 giây | Giữ phanh, chờ người lái xác nhận |
 
-CAN chuẩn 11 bit, 125 kbit/s. Byte đánh số từ 0.
+Nếu khoảng cách trở lại ít nhất 20 cm trước 3 giây, STOP tự trở về ACTIVE. Tại đúng 3 giây, HOLD được ưu tiên kể cả khi nhận mẫu khoảng trống cùng lúc. Trong HOLD, đường thông thoáng tự nó không nhả phanh. Phải có mẫu ga mới tăng hơn 50 đơn vị ADC 12 bit và khoảng cách ít nhất 20 cm. Mốc so là mức ADC thấp nhất đã thấy sau khi vào HOLD. Nhấn ga khi vật vẫn chắn sẽ tiêu thụ lần xác nhận đó, nên cần nhả và nhấn lại sau khi đường rõ.
 
-| ID | Phát → nhận | DLC | Nội dung | Chu kỳ |
-|---|---|---:|---|---|
-| 010 | ADAS → ECM, BCM, Cluster | 1 | Phanh tự động 0/1 | 50 ms và khi đổi |
-| 011 | ECM → BCM, Cluster | 1 | Phanh tổng hợp đã áp dụng 0/1 | 50 ms và khi đổi |
-| 020 | ADAS → ECM | 3 | RPM mục tiêu/10, km/h mục tiêu, điều khiển | 50 ms và khi đổi điều khiển |
-| 021 | ECM → ADAS, BCM, Cluster | 4 | RPM đo/10, km/h mô phỏng, ga thô 0–100%, phanh chân 0/1 | 50 ms và khi đổi phanh chân |
-| 030 | ADAS → BCM, Cluster | 6 | Mức/cm trái, mức/cm trước, mức/cm phải | 100 ms |
-| 040 | ECM → Cluster | 1 | Góc lái có dấu −45…45°, 80 hex khi lỗi | 100 ms |
-| 050 | BCM → ADAS, ECM, Cluster | 1 | Bit 0 ACC, bit 1 CC, bit 2 AEB | 100 ms và khi đổi |
-| 051 | ADAS → Cluster | 8 | Version=2, CC, ACC, AEB, flags, tốc độ chốt, mục tiêu, lý do | 100 ms |
-| 060 | BCM → Cluster | 1 | Bit 0 trái, bit 1 hazard, bit 2 phải | 100 ms và khi đổi |
-| 070 | ECM → Cluster | 2 | Nhiên liệu %, nhiệt độ nước °C | 500 ms |
+Ngưỡng 50 được hiểu là số đếm ADC trong thang 0–4095. ECM gửi số đếm sau lọc để tránh một xung nhiễu đơn lẻ. Thay ADAS_HOLD_PEDAL_DELTA_ADC nếu hiệu chuẩn bàn đạp thực tế cần khác.
 
-Trong 021, ga FF hex báo ADC thiếu mẫu. Encoder thiếu mẫu dùng cặp FF FF ở hai byte đầu. Byte phanh chân vẫn có hiệu lực để BCM hủy CC/ACC. ADAS yêu cầu DLC 4 để tự điều khiển. Cluster có thể đọc DLC 2 cũ để hiển thị. ADAS hiện ECM FORMAT khi gặp frame cũ. ADAS lấy km/h trực tiếp từ byte 1.
-
-ECM quy đổi km/h = round(min(240, abs(RPM) × 240 / 270)). 208 RPM cho 15 B9 hex, hiển thị 210 RPM và 185 km/h sau lượng tử hóa. 270 RPM cho 1B F0 hex. ADC mức chất lỏng đầy hiện tạm hiệu chuẩn ở 2048, cần chỉnh ECM_FUEL_FULL_ADC theo giá trị thực trên mạch.
-
-## Chuyển nguồn điều khiển
-
-| Byte 2 của 020, hex | ECM thực hiện |
-|---|---|
-| 00 | Dùng ADC ga |
-| 01 | Dùng mục tiêu ACC ở byte 1 |
-| 02 | Dùng mục tiêu CC ở byte 1 |
-| 80 | Ngắt lực kéo, ví dụ AEB hoặc lỗi bộ điều khiển |
-| 81 | Ngắt lực kéo khi ACC giữ dừng hoặc lỗi |
-| 82 | Ngắt lực kéo khi CC lỗi |
-
-Lệnh về ADC ga và lệnh ngắt lực kéo có hai byte đầu bằng 00 00. Mục tiêu 0 với điều khiển 01/02 cũng đưa PWM về 0. 010 và phanh chân được xét trước điều khiển tốc độ. Lệnh phanh đã xác nhận chỉ nhả bằng thông điệp nhả hợp lệ.
-
-050 thể hiện lựa chọn từ nút. ECM nhận OFF để hủy ngay, kiểm tra đúng CC/ACC khi nhận 020 và dừng tự điều khiển nếu quá 500 ms mất lệnh hoặc lựa chọn. Chưa có lệnh tự điều khiển thì ADC ga vẫn hoạt động. Nếu đang tự điều khiển mà mất lệnh, ECM giữ ngắt lực kéo cho đến khi có OFF hoặc 020 trả quyền về người lái. 051 có thể chậm, mất hoặc đến sau 020 mà không làm thay đổi PWM.
-
-CC và ACC chốt tốc độ hiện tại trong dải 5–240 km/h mô phỏng. Nếu bật khi đứng yên, chế độ chờ đến khi đủ tốc độ và dữ liệu. CC dùng PI giữ tốc độ. ECM khởi tạo PI từ duty đang áp dụng để giảm bước nhảy khi chuyển sang CC. ACC chốt cùng cách rồi giới hạn mục tiêu theo khoảng cách trước, có bám, dừng và giữ dừng. Tại 185 km/h, khoảng trống để ACC đạt đủ tốc độ chốt khoảng 108 cm theo hệ số mô hình hiện tại. Đặt vật trước ở 150 cm khi thử chốt, sau đó đưa gần để quan sát bám.
-
-Người lái tăng ga vượt ngưỡng thì ADAS tạm trả quyền điều khiển qua 020. Khi ga trở lại ngưỡng, chế độ tiếp tục theo máy trạng thái. Phanh chân hủy CC/ACC. Mất dữ liệu sau khi đã kích hoạt yêu cầu OFF rồi chọn lại sau khi dữ liệu hồi phục. CC vẫn giữ tốc độ khi cảm biến trước thiếu mẫu, đồng thời 051 báo lỗi riêng của AEB. ACC cần cảm biến trước hợp lệ.
+ACC được phép khởi hành từ đứng yên sau thao tác chọn của người lái khi cảm biến và đường phía trước hợp lệ. ACTIVE dùng trực tiếp hai mục tiêu 30/50, còn ECM giới hạn tốc độ tăng PWM. Cảm biến trước thiếu dữ liệu thì ACC không phát lệnh tăng tốc. Khi đã chạy mà mất tín hiệu, cần OFF rồi chọn lại sau khi tín hiệu hồi phục.
 
 ~~~mermaid
-flowchart LR
-    ADC[ADC ga] --> ECM[ECM chọn nguồn]
-    ENC[Encoder] --> FB[021 phản hồi 4 byte]
-    FB --> ADAS[CC / ACC]
-    BTN[Nút BCM 050] --> ADAS
-    SON[Cảm biến trước] --> ADAS
-    ADAS --> CMD[020 mục tiêu và điều khiển]
-    CMD --> ECM
-    ECM --> PWM[PWM động cơ]
-    ADAS --> BRAKE[010 phanh ưu tiên]
-    BRAKE --> ECM
-    ADAS --> STATUS[051 hiển thị]
+stateDiagram-v2
+    [*] --> OFF
+    OFF --> ACTIVE: Chọn ACC và đủ dữ liệu
+    ACTIVE --> STOP: d < 20 cm
+    STOP --> ACTIVE: d >= 20 cm và t < 3 s
+    STOP --> HOLD: t >= 3 s
+    HOLD --> ACTIVE: d >= 20 cm và tăng ADC > 50
+    ACTIVE --> OFF: Nút tắt hoặc phanh chân
+    STOP --> OFF: Nút tắt hoặc phanh chân
+    HOLD --> OFF: Nút tắt hoặc phanh chân
 ~~~
 
-## Phanh khẩn cấp
+Timer của mô hình tính từ lúc phát lệnh STOP theo yêu cầu thiết kế. Mục STOP không đợi encoder xác nhận đứng yên mới bắt đầu đếm.
 
-Cảnh báo AEB bắt đầu khi đang chuyển động và khoảng cách trước tối đa 50 cm, tương ứng mức 2 trở vào. Phanh bắt đầu ở tối đa 20 cm với hai mẫu gần xác nhận. Tối đa 8 cm có thể phanh ngay. TTC không gây phanh từ ngoài vùng 20 cm. Hysteresis nhả dùng 35 cm, ba mẫu rõ, thời gian giữ tối thiểu 300 ms và điều kiện tốc độ/ga để tránh nhấp nhả. Đây là hiệu chuẩn cho mô hình trên bàn.
+## CC
 
-BCM điều khiển còi theo cảm biến trái/phải với ba chu kỳ 1.400/800/250 ms. Cảm biến trước phục vụ AEB/ACC.
+Chỉ cho phép chốt khi tốc độ từ 30 km/h trở lên. Tốc độ và PWM hiện tại được ghi nhận một lần khi chọn CC. Ga thấp hơn mức giữ tốc độ vẫn giữ CC. Khi yêu cầu duty từ bàn đạp vượt mốc chốt hơn 5 điểm phần trăm, CC hủy và trả quyền về ga. Mốc chốt lấy lớn hơn giữa duty đang áp dụng và duty bàn đạp tại lúc chọn để dung sai việc nhấn nút khi PWM còn đang tăng. Giới hạn 5 điểm thực hiện ý dung sai chân ga nhẹ trong ghi chú của bản vẽ.
 
-## Nạp và kiểm tra
+CC đã hủy sẽ cần nhấn nút lại, không tự tiếp tục khi nhả ga. Phanh chân và AEB cũng hủy CC. Chọn CC khi dưới 30 km/h báo SPEED RANGE và cần tắt/chọn lại. CC giữ tốc độ độc lập với cảm biến trước, đồng thời AEB có thể báo thiếu cảm biến.
 
-Nạp ECM, BCM, ADAS cùng giao thức này rồi build/deploy Cluster. Các chân CubeMX và năm task mỗi firmware dùng cấu hình hiện có. Bật Keep User Code when re-generating. Thay đổi firmware nằm trong vùng USER CODE.
+ECM khởi tạo PI theo PWM hiện tại khi chốt CC gần tốc độ đang chạy. Với mục tiêu ACC thấp hơn nhiều, ECM giảm PWM thay vì giữ duty cao của ga cũ. Ga điều khiển tay vẫn có bù khởi động 42%. PI khi động cơ đã quay được phép xuống dưới 42% để đạt mục tiêu 30/50 km/h. Khi khởi hành tự động từ dừng, ECM dùng một cửa sổ hỗ trợ khởi động tối đa 450 ms gồm tăng duty và giữ ngắn 42%, sau đó PI điều tiết toàn dải. Phanh, mục tiêu 0 hoặc mất quyền điều khiển hủy hỗ trợ này.
 
-1. Bật hệ thống với CC/ACC tắt. Xem 021 có DLC 4 và 020 có DLC 3. 021 vẫn phát khi ga bằng 0. Động cơ chạy theo biến trở.
-2. Cho động cơ quay khoảng 180 km/h, đặt vật trước 150 cm, nhấn CC. 050 chuyển sang 06 nếu AEB bật. 020 chuyển sang điều khiển 02 và giữ mục tiêu gần tốc độ lúc chọn. Nhả ga để xác nhận vòng giữ tốc độ.
-3. Tắt CC rồi chọn ACC. 050 chuyển sang 05, 020 điều khiển 01. Dịch vật trước gần dần để xem mục tiêu giảm. Kiểm tra phanh chân hủy chế độ.
-4. Thử vật trước 60, 40, 25, 15 cm để kiểm tra vùng cảnh báo/phanh. Khoảng cách trước ở cặp giữa của 030.
-5. Rút dây CAN ADAS khi đang giữ tốc độ để xác nhận PWM về 0 khi hết hạn. Nối lại, OFF rồi chọn lại để tiếp tục.
+Các hệ số PI là hệ số bàn thử ban đầu. Cần đo RPM thực, PWM và thời gian đáp ứng để hiệu chỉnh trên JGB37-545 của người dùng.
 
-Ghi trace trên Pi bằng lệnh sau.
+## AEB và ba cảm biến
+
+| Mức trong 030 | Khoảng cách | Hành vi |
+|---|---|---|
+| 0 | >50 cm | Không cảnh báo khoảng cách |
+| 3 | >20 đến 50 cm | Cảnh báo xa, còi bên chậm |
+| 2 | >10 đến 20 cm | Cảnh báo gần, còi bên trung bình |
+| 1 | 2 đến 10 cm | Cảnh báo gần nhất, còi bên nhanh; cảm biến trước kích hoạt AEB khi đang chuyển động |
+| FF | Thiếu mẫu hoặc ngoài khoảng đo hợp lệ | Cặp FF FF |
+
+Mức 1 là gần nhất theo ghi chú trong PDF. BCM chọn mức nguy hiểm nhất giữa trái và phải. Còi bật 100 ms với chu kỳ 1.400/800/250 ms cho mức 3/2/1. Cặp giữa trong 030 thuộc cảm biến trước, phục vụ ACC/AEB.
+
+AEB có ưu tiên trước CC/ACC. Khoảng cách trước tối đa 10 cm khi đang chuyển động kích hoạt phanh và hủy lựa chọn CC/ACC. Khoảng cách trên 10 đến 50 cm cảnh báo. AEB không dùng TTC để phanh từ vùng xa. Để nhả AEB cần ít nhất 20 cm, ba mẫu rõ, giữ tối thiểu 300 ms, xe đã dừng và ga đã nhả hoặc đang đạp phanh chân. Mất Echo hoặc đổi nút OFF không nhả một lệnh phanh đã khóa. Sau khi nhả, hệ thống về điều khiển tay; muốn giữ tốc độ phải chọn lại.
+
+ACC tự STOP ở dưới 20 cm vẫn giữ lựa chọn ACC. BCM chỉ hủy theo phanh chân, AEB thực sự hoặc người lái hủy CC bằng ga.
+
+## Giao thức CAN
+
+CAN chuẩn 11 bit, 125 kbit/s. Bỏ 022 và 023. 020 quyết định nguồn điều khiển động cơ. 051 phục vụ hiển thị và báo hủy lựa chọn về BCM, không tham gia cấp quyền cho ECM.
+
+| ID | Phát → nhận | DLC | Nội dung |
+|---|---|---:|---|
+| 010 | ADAS → ECM, BCM, Cluster | 1 | Phanh tự động 0/1, gồm ACC STOP/HOLD và AEB |
+| 011 | ECM → BCM, Cluster | 1 | Phanh tổng hợp đang áp dụng |
+| 020 | ADAS → ECM | 3 | RPM mục tiêu/10, km/h mục tiêu, control |
+| 021 | ECM → ADAS, BCM, Cluster | 8 | RPM/10, km/h, ga %, phanh chân, ADC thấp, ADC cao, duty áp dụng %, duty ga yêu cầu % |
+| 030 | ADAS → BCM, Cluster | 6 | Mức/cm trái, mức/cm trước, mức/cm phải |
+| 040 | ECM → Cluster | 1 | Góc lái có dấu −45…45°, 80 hex khi thiếu mẫu |
+| 050 | BCM → ADAS, ECM, Cluster | 1 | Bit 0 ACC, bit 1 CC, bit 2 AEB |
+| 051 | ADAS → BCM, Cluster | 8 | Version=3, CC, ACC, AEB, flags, tốc độ đặt, mục tiêu, lý do |
+| 060 | BCM → Cluster | 1 | Bit 0 trái, bit 1 hazard, bit 2 phải |
+| 070 | ECM → Cluster | 2 | Nhiên liệu %, nhiệt độ nước °C |
+
+021 phát 50 ms và khi đổi phanh chân. ADC 12 bit ghép little endian, FFFF khi lỗi. Byte ga và duty yêu cầu dùng FF khi ADC lỗi. Cặp RPM/km/h FF FF khi encoder lỗi, nhưng phanh chân vẫn có hiệu lực. 020/010 phát 50 ms và khi đổi quyền/phanh. 051/030 phát 100 ms. ADAS yêu cầu 021 đủ 8 byte để thực hiện đầy đủ CC/HOLD. ECM FORMAT cho biết firmware các node chưa cùng định dạng.
+
+Control trong 020 dùng 00 cho ga, 01 cho ACC, 02 cho CC, 80 cho ngắt lực kéo toàn cục, 81 cho ACC STOP/HOLD hoặc lỗi và 82 cho CC lỗi. Lệnh ga/ngắt lực kéo có hai byte đầu bằng 00 00. 050 OFF hủy lựa chọn tương ứng. Lệnh tự điều khiển quá hạn 500 ms ngắt PWM; lệnh đến muộn không tự khởi động lại trước OFF hoặc thông điệp trả quyền hợp lệ.
+
+021#15B9260040064040 là một ví dụ cấu trúc, không phải giá trị hiệu chuẩn bắt buộc. Hai byte đầu 15 B9 biểu diễn khoảng 210 RPM và 185 km/h sau lượng tử hóa. ADC 0640 hex bằng 1600. Hai duty được đọc theo số phần trăm. km/h luôn do ECM quy đổi từ encoder theo mốc 270 RPM → 240 km/h. Với 208 RPM thực, hai byte đầu là 15 B9.
+
+Trong 051, các enum giữ số đã dùng để giảm thay đổi giao diện. CC 0 OFF, 1 STANDBY, 2 ACTIVE, 4 CANCELLED, 5 FAULT. ACC 0 OFF, 1 STANDBY, 2 FREE, 3 CRAWL, 6 STOP, 7 HOLD, 8 CANCELLED, 9 FAULT. AEB 0 OFF, 1 MONITOR, 2 WARNING, 3 BRAKING, 4 RECOVERY, 5 FAULT. Lý do 9 nay là DRIVER ACCEL, 10 SPEED RANGE và 13 ECM FORMAT.
+
+## Kiểm tra trên mô hình
+
+Nạp đồng bộ ba firmware và build/deploy Cluster. Chân CubeMX và cấu hình task vẫn theo project hiện có. Thay đổi nằm trong USER CODE. Theo dõi các frame với lệnh sau.
 
 ~~~sh
 candump -tz can0,010:7FF,011:7FF,020:7FF,021:7FF,030:7FF,050:7FF,051:7FF
 ~~~
 
-CC giữ 185 km/h dùng 020#15B902. 020#000000 trả về ga, 020#000080 ngắt lực kéo. 021#15B92000 báo 210 RPM, 185 km/h, ga 32%, nhả phanh.
+1. CC/ACC OFF, thử ga và góc lái. 021 phải có DLC 8. Khi ga hợp lệ, ADC và hai duty phải có ý nghĩa.
+2. Tạo tốc độ trên 30 km/h, chọn CC, nhả ga. Mục tiêu 020 giữ giá trị lúc chọn. Tăng ga hơn ngưỡng duty chốt để xác nhận CC hủy; nhả ga không tự bật lại.
+3. Chọn ACC với vật trước 60 cm, xác nhận mục tiêu 50 km/h. Đưa vật tới 30 cm để thấy mục tiêu 30 km/h. Đưa tới 15 cm để thấy STOP, mục tiêu 0 và đèn phanh.
+4. Trả vật về 30 cm trước 3 giây để tự đi lại. Lặp lại và giữ 15 cm trên 3 giây để vào HOLD. Di chuyển vật ra nhưng giữ ga như cũ phải tiếp tục HOLD. Nhả rồi tăng ga hơn 50 ADC để xác nhận đi lại.
+5. Khi động cơ quay, đưa vật trước vào 8 cm để thử AEB. Xác nhận CC/ACC tắt, phanh giữ và chỉ nhả khi đáp ứng điều kiện rõ đường/ga. Thử riêng vật bên 40/15/8 cm để nghe ba nhịp còi.
 
-Việc rà soát chưa tái hiện được treo phần cứng. Các task có giới hạn lượng xử lý, TX mục tiêu 50 ms và trạng thái 100 ms, không có vòng chờ CAN trong vùng khóa ngắt. Cần ghi trace kèm bộ đếm task khi thử trên board nếu còn treo.
+Nếu chỉ PWM ngừng nhưng các bộ đếm task và CAN vẫn tăng, đó là trạng thái điều khiển cần giải mã, khác với treo CPU. Khi thử nếu thật sự ngừng task, ghi các bộ đếm trong adasDiagnostics, trạng thái startup và trace cuối cùng để xác định vị trí dừng. Chưa có phép đo trên board để khẳng định đã loại hết lỗi treo.
 
-Ba firmware đã liên kết Cortex-M3 trong giới hạn 64 KiB Flash và 20 KiB RAM. Kiểm thử thực thi hàm nguồn gồm hơn 50.000 trường hợp liên thông, 40.757 trường hợp ADAS, bài thử chuyển quyền ECM và 491 tình huống BCM. Bộ giải mã C++ Cluster đã kiểm tra frame 021 mới, version 051 và dữ liệu lỗi. Chưa thử thời gian thực trên board.
+## Cơ sở thực tế
+
+Bosch mô tả ACC Stop & Go có thể đi chậm, dừng hẳn và yêu cầu tác động ga để tiếp tục sau dừng dài. Tài liệu Volvo Queue Assist nêu tự tiếp tục sau dừng ngắn khoảng 3 giây và cần thao tác người lái khi chờ lâu hơn. Các chuyển trạng thái của mô hình dựa vào nguyên tắc đó; các mốc cm và mục tiêu 30/50 được lấy từ thiết kế người dùng.
+
+- [Bosch Adaptive Cruise Control](https://www.bosch-mobility.com/en/solutions/assistance-systems/adaptive-cruise-control/)
+- [Volvo XC60 Queue Assist](https://www.volvocars.com/en-ca/support/car/xc60/14w46/article/3ba5e843aab4cfe4c0a801e8008db80c_973e6b16aab653a6c0a801e800305c83_61031d4daa3e5dfec0a801e80191576e/)
+
+Kiểm thử thực thi hàm nguồn đạt 81.183 trường hợp ADAS và 50.026 trường hợp liên thông ECM–ADAS. Các bài thử gồm biên 10/20/50 cm, mốc STOP 2.999/3.000 ms, ADC tăng 50/51 count, CC ga vượt 5/6 điểm duty, hủy AEB, mất dữ liệu và khởi động sau nhả phanh. Ba firmware đã liên kết cho Cortex-M3 trong giới hạn 64 KiB Flash/20 KiB RAM. BCM và C++ Cluster có bộ kiểm thử riêng; component trạng thái QML đã kiểm tra bằng Qt 5.15.2. Chưa có kết quả chạy thời gian thực trên mô hình của người dùng.

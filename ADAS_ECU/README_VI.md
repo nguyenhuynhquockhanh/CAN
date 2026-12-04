@@ -1,6 +1,6 @@
 # ADAS ECU cho project CubeMX của bạn
 
-Giao thức điều khiển hiện tại dùng 020 ba byte và 021 bốn byte. Xem [PROTOCOL_CAN.md](../PROTOCOL_CAN.md) để nạp cùng phiên bản ECM/BCM và thử CC, ACC, AEB.
+Giao thức điều khiển hiện tại dùng 020 ba byte và 021 tám byte. Xem [PROTOCOL_CAN.md](../PROTOCOL_CAN.md) để nạp cùng phiên bản ECM/BCM và thử CC, ACC, AEB.
 
 Chép `Core/Src/main.c` của gói này vào đúng `Core/Src/main.c` trong project **ADAS** bạn vừa Generate. Bản này dựa trên chính `main.c` bạn gửi và đặt phần ứng dụng trong các vùng `USER CODE`. Keil đã có mục `main.c` nên bạn chỉ cần lưu file, mở project ADAS rồi chọn **Rebuild all target files**. Các mục build do CubeMX tạo tiếp tục dùng từ project của bạn, gồm `freertos.c`, `cmsis_os.c`, `stm32f1xx_it.c`, `stm32f1xx_hal_msp.c`, `stm32f1xx_hal_timebase_tim.c`, kernel, startup và port FreeRTOS.
 
@@ -35,25 +35,25 @@ Trong **FreeRTOS** giữ CMSIS_V1, dynamic allocation, `heap_4`, tick 1000 Hz, t
 
 CubeMX tạo năm task CMSIS_V1 và khởi động scheduler bằng `osKernelStart()`. `StartCanRxTask` giải mã CAN, `StartAdasTask` chạy máy trạng thái CC/ACC/AEB, `StartSonarTask` đo và lọc khoảng cách, `StartCanTxTask` sở hữu việc gửi CAN, `StartMonitorTask` theo dõi hoạt động. ISR ghi cạnh Echo, chuyển dữ liệu CAN vào queue hoặc báo sự kiện. Phần tính khoảng cách và quyết định điều khiển nằm trong task.
 
-CAN standard 11 bit, 125 kbit/s. Gói khoảng cách `0x030` mang **6 byte**, theo thứ tự trái, trước, phải. Mỗi cặp `[level, cm]` dùng mức 1 cho trên 50 cm, mức 2 cho 21–50 cm, mức 3 cho tối đa 20 cm. Cặp `FF FF` báo timeout, lỗi hoặc mẫu quá hạn.
+CAN standard 11 bit, 125 kbit/s. Gói khoảng cách `0x030` mang **6 byte**, theo thứ tự trái, trước, phải. Mỗi cặp `[level, cm]` dùng mức 0 cho trên 50 cm, mức 3 cho trên 20–50 cm, mức 2 cho trên 10–20 cm và mức 1 cho tối đa 10 cm. Cặp `FF FF` báo timeout, lỗi hoặc mẫu quá hạn.
 
 | ID | Hướng | Payload |
 |---|---|---|
-| `0x021` | ECM → ADAS/BCM/Cluster | `[rpm/10, speed_kmh, pedal_pct, physical_brake]` |
+| `0x021` | ECM → ADAS/BCM/Cluster | `[rpm/10, speed_kmh, pedal_pct, physical_brake, adc_lo, adc_hi, duty_pct, pedal_duty_pct]` |
 | `0x050` | BCM → ADAS/ECM | Bit 0 ACC, bit 1 CC, bit 2 AEB |
 | `0x010` | ADAS → ECM/BCM | `[brake]` |
 | `0x020` | ADAS → ECM | `[rpm/10, speed_kmh, control]` mục tiêu và chuyển quyền |
 | `0x030` | ADAS → BCM | `[L_level,L_cm,F_level,F_cm,R_level,R_cm]` |
-| `0x051` | ADAS → Cluster | `[version,CC,ACC,AEB,flags,set_kmh,target_kmh,reason]` |
+| `0x051` | ADAS → BCM/Cluster | `[version,CC,ACC,AEB,flags,set_kmh,target_kmh,reason]` |
 
-ECM dùng lệnh 020 để chọn ADC ga hoặc mục tiêu CC/ACC. Phanh chân trong 021 được BCM dùng để hủy giữ tốc độ. Nạp ECM, BCM và ADAS cùng phiên bản giao thức này. 051 là dữ liệu hiển thị version 2.
+ECM dùng lệnh 020 để chọn ADC ga hoặc mục tiêu CC/ACC. Phanh chân trong 021 được BCM dùng để hủy giữ tốc độ. Nạp ECM, BCM và ADAS cùng phiên bản giao thức này. 051 version 3 báo trạng thái cho Cluster và hủy lựa chọn cho BCM khi AEB hoặc người lái tăng ga hủy CC. ECM nhận lệnh trực tiếp qua 020.
 
 ## Chạy thử trên mô hình
 
 1. Rebuild target ADAS. Nếu đường dẫn port FreeRTOS lỗi trên Compiler 6, kiểm tra **Include Paths** và **Misc Controls** ở cả target và nhóm Middlewares. Mỗi target build một `port.c` cùng thư mục với `portmacro.h` đúng phiên bản kernel.
 2. Nạp firmware, mở Watch `adasDiagnostics`. Xem `startupError` để dò khởi động, `controlCycles` để xác nhận scheduler, `rxAccepted` và `canErrors` để kiểm tra bus, `sonarTimeouts` để kiểm tra ba Echo.
 3. Khi đo trên bàn thử, dịch vật qua các khoảng 60, 40 và 15 cm. Xem cặp byte của đúng cảm biến trên `0x030`, rồi thử rút Echo để nhận `FF FF`. Kết nối thêm node hoặc CAN adapter ở chế độ có ACK khi đo frame thực trên bus.
-4. Xác nhận ECM gửi `0x021` DLC 4, BCM gửi `0x050`. Thử bật CC và nhấn phanh chân để kiểm tra hủy giữ tốc độ. Thử ACC với vật phía trước và xem target `0x020`. Thử AEB với vật đến gần khi mô hình báo đang di chuyển và kiểm tra cờ trạng thái cùng `0x010`.
+4. Xác nhận ECM gửi `0x021` DLC 8, BCM gửi `0x050`. Thử bật CC và nhấn phanh chân để kiểm tra hủy giữ tốc độ. Thử ACC với vật phía trước và xem target `0x020`. Thử AEB với vật đến gần khi mô hình báo đang di chuyển và kiểm tra cờ trạng thái cùng `0x010`.
 
 | `startupError` | Kiểm tra trong Keil hoặc CubeMX |
 |---:|---|

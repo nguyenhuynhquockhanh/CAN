@@ -24,7 +24,7 @@ typedef enum { ACC_OFF, ACC_STANDBY, ACC_CRUISE, ACC_FOLLOW, ACC_OVERRIDE,
 typedef enum { AEB_OFF, AEB_MONITOR, AEB_WARNING, AEB_BRAKING, AEB_RECOVERY, AEB_FAULT } AdasAebState;
 typedef enum { ADAS_OK, ADAS_WAIT_OFF, ADAS_BAD_MODE, ADAS_STALE_MODE,
                ADAS_STALE_SPEED, ADAS_STALE_DRIVER, ADAS_BAD_FRONT,
-               ADAS_DRIVER_BRAKE, ADAS_AEB_INTERVENTION, ADAS_OVERRIDE_TIMEOUT,
+               ADAS_DRIVER_BRAKE, ADAS_AEB_INTERVENTION, ADAS_DRIVER_ACCEL,
                ADAS_SET_SPEED_RANGE, ADAS_TRANSPORT_FAULT, ADAS_TASK_FAULT,
                ADAS_ECM_FORMAT } AdasReason;
 
@@ -42,6 +42,8 @@ typedef struct {
     uint32_t offEpoch, brakePressSeq;
     uint8_t modeSeen, speedSeen, driverSeen, driverValid, legacyFeedback;
     uint8_t mode, rpmByte, speedKmh, pedalPct, pedalBrake;
+    uint16_t pedalAdc;
+    uint8_t appliedDutyPct, driverDutyPct;
     uint8_t transportFault, taskFault;
     AdasRange range[ADAS_SENSOR_COUNT];
 } AdasInputs;
@@ -56,13 +58,10 @@ typedef struct {
     AdasAebState aeb;
     AdasReason blockedReason;
     uint32_t lastStepMs, lastOffEpoch, lastBrakeSeq, frontSeq;
-    uint32_t previousFrontAtMs, overrideAtMs, stopAtMs, clearAtMs;
-    uint32_t aebAtMs, recoveryAtMs;
-    int32_t rampMilliKmh;
-    uint16_t previousFrontCm, ttcMs;
-    uint8_t ccBlocked, accBlocked, haveOff, pedalBaseline, setKmh;
-    uint8_t havePreviousFront, closeCount, clearCount, clearTiming, stoppedTiming;
-    uint8_t holdPedalArmed, accBrakeLatched;
+    uint32_t aebAtMs, recoveryAtMs, stopAtMs, holdDriverAtMs;
+    uint16_t holdPedalAdc;
+    uint8_t ccBlocked, accBlocked, haveOff, setKmh, ccReferenceDutyPct;
+    uint8_t clearCount, accBrakeLatched;
 } AdasController;
 
 typedef enum { SONAR_IDLE, SONAR_WAIT_RISE, SONAR_WAIT_FALL, SONAR_DONE, SONAR_TIMEOUT } SonarPhase;
@@ -109,7 +108,7 @@ typedef struct {
 #define ADAS_CAN_SONAR          0x030U
 #define ADAS_CAN_MODE           0x050U
 #define ADAS_CAN_STATUS         0x051U
-#define ADAS_PROTOCOL_VERSION   2U
+#define ADAS_PROTOCOL_VERSION   3U
 
 #define ADAS_MODE_ACC           0x01U
 #define ADAS_MODE_CC            0x02U
@@ -117,10 +116,9 @@ typedef struct {
 #define ADAS_SPEED_MAX_KMH      240U
 #define ADAS_RPM_AT_MAX_SPEED   270U /* Match ECM_MODEL_RPM_AT_MAX_SPEED. */
 #define ADAS_RPM_BYTE_STEP      10U
-#define ADAS_CC_MIN_KMH         5U
+#define ADAS_CC_MIN_KMH         30U
 #define ADAS_CC_MAX_KMH         240U
-#define ADAS_ACC_MIN_SET_KMH    5U
-#define ADAS_ACC_MAX_KMH        240U
+#define ADAS_CC_PEDAL_MARGIN_PCT 5U
 
 #define ADAS_CONTROL_MS         10U
 #define ADAS_TX_COMMAND_MS      50U
@@ -141,31 +139,23 @@ typedef struct {
 #define ADAS_SONAR_MIN_US        116U
 #define ADAS_SONAR_MAX_US        23200U
 #define ADAS_SONAR_US_PER_CM     58U
-#define ADAS_LEVEL_NEAR_CM       50U
-#define ADAS_LEVEL_VERY_NEAR_CM  20U
+#define ADAS_LEVEL_CLEAR_CM      50U
+#define ADAS_LEVEL_NEAR_CM       20U
+#define ADAS_LEVEL_VERY_NEAR_CM  10U
 #define ADAS_WIRE_INVALID        0xFFU
 
-/* Geometry scale 1:100: simulated km/h -> physical tabletop cm/s.
- * Calibrate this together with ECM_MODEL_RPM_AT_MAX_SPEED before moving a model. */
-#define ADAS_MODEL_DISTANCE_SCALE 100U
-#define ADAS_ACC_HEADWAY_MS       1500U
-#define ADAS_ACC_STOP_CM          30U
-#define ADAS_ACC_RESTART_CM       40U
-#define ADAS_ACC_CLEAR_MS         300U
+/* Stop & Go bench distances specified by the node design. */
+#define ADAS_ACC_FREE_KMH         50U
+#define ADAS_ACC_CRAWL_KMH        30U
+#define ADAS_ACC_STOP_CM          20U
+#define ADAS_ACC_FREE_CM          50U
 #define ADAS_ACC_AUTO_RESUME_MS   3000U
-#define ADAS_ACCEL_KMH_PER_S      5U
-#define ADAS_DECEL_KMH_PER_S      20U
-#define ADAS_OVERRIDE_ENTER_PCT   10U
-#define ADAS_OVERRIDE_EXIT_PCT    3U
-#define ADAS_OVERRIDE_MAX_MS      20000U
+#define ADAS_HOLD_PEDAL_DELTA_ADC 50U
 #define ADAS_STOP_SPEED_KMH       2U
 
-#define ADAS_AEB_IMMEDIATE_CM     8U
-#define ADAS_AEB_BRAKE_CM         20U
-#define ADAS_AEB_RELEASE_CM       35U
+#define ADAS_AEB_IMMEDIATE_CM     10U
+#define ADAS_AEB_RELEASE_CM       20U
 #define ADAS_AEB_WARN_CM          50U
-#define ADAS_AEB_TTC_BRAKE_MS     700U
-#define ADAS_AEB_TTC_WARN_MS      1500U
 #define ADAS_AEB_MIN_HOLD_MS      300U
 #define ADAS_AEB_RECOVERY_MS      500U
 #define ADAS_AEB_CLEAR_SAMPLES    3U
@@ -254,16 +244,10 @@ static int Fresh(uint8_t seen, uint32_t now, uint32_t at, uint32_t limit)
     return seen != 0U && (uint32_t)(now - at) < limit;
 }
 
-static uint8_t LimitSpeed(uint32_t speed, uint32_t low, uint32_t high)
-{
-    return (uint8_t)(speed < low ? low : (speed > high ? high : speed));
-}
-
 static void Adas_Init(AdasController *s, uint32_t nowMs)
 {
     memset(s, 0, sizeof(*s));
     s->lastStepMs = nowMs;
-    s->ttcMs = UINT16_MAX;
     s->haveOff = 1U;
 }
 
@@ -280,31 +264,37 @@ static int Adas_AcceptCan(AdasInputs *in, uint16_t id, uint8_t dlc,
         in->modeAtMs = receivedAtMs;
         return 1;
     case ADAS_CAN_SPEED:
-        /* 021 carries measured RPM, model speed, raw pedal and physical brake.
-         * Refresh each input group independently so encoder loss cannot hide
-         * a driver's brake press. Byte speed is already calibrated by ECM. */
-        if (dlc == 2U) {
+        /* One 021 carries all feedback. Braking remains observable when the
+         * encoder or analog channels report unavailable data. */
+        if (dlc == 2U || dlc == 4U) {
             in->legacyFeedback = 1U;
             in->speedSeen = 0U;
             in->driverSeen = 0U;
             return 0;
         }
-        if (dlc != 4U || (data[2] > 100U && data[2] != ADAS_WIRE_INVALID) ||
-            data[3] > 1U || (data[1] > ADAS_SPEED_MAX_KMH && data[1] != ADAS_WIRE_INVALID))
-            return 0;
-        in->legacyFeedback = 0U;
-        if (data[3] != 0U && (in->driverSeen == 0U || in->pedalBrake == 0U)) ++in->brakePressSeq;
-        in->pedalPct = data[2];
-        in->pedalBrake = data[3];
-        in->driverValid = data[2] <= 100U;
-        in->driverSeen = 1U;
-        in->driverAtMs = receivedAtMs;
-        if (data[1] <= ADAS_SPEED_MAX_KMH) {
-            in->rpmByte = data[0];
-            in->speedKmh = data[1];
-            in->speedSeen = 1U;
-            in->speedAtMs = receivedAtMs;
-        } else in->speedSeen = 0U;
+        if (dlc != 8U || (data[2] > 100U && data[2] != ADAS_WIRE_INVALID) ||
+            data[3] > 1U || (data[1] > ADAS_SPEED_MAX_KMH && data[1] != ADAS_WIRE_INVALID) ||
+            (data[6] > 100U && data[6] != ADAS_WIRE_INVALID) ||
+            (data[7] > 100U && data[7] != ADAS_WIRE_INVALID)) return 0;
+        {
+            uint16_t adc = (uint16_t)data[4] | ((uint16_t)data[5] << 8);
+            if (adc > 4095U && adc != UINT16_MAX) return 0;
+            in->legacyFeedback = 0U;
+            if (data[3] != 0U && (!in->driverSeen || !in->pedalBrake)) ++in->brakePressSeq;
+            in->pedalPct = data[2];
+            in->pedalBrake = data[3];
+            in->pedalAdc = adc;
+            in->appliedDutyPct = data[6];
+            in->driverDutyPct = data[7];
+            in->driverValid = data[2] <= 100U && adc <= 4095U &&
+                              data[6] <= 100U && data[7] <= 100U;
+            in->driverSeen = 1U;
+            in->driverAtMs = receivedAtMs;
+            if (data[1] <= ADAS_SPEED_MAX_KMH) {
+                in->rpmByte = data[0]; in->speedKmh = data[1];
+                in->speedSeen = 1U; in->speedAtMs = receivedAtMs;
+            } else in->speedSeen = 0U;
+        }
         return 1;
     default:
         return 0;
@@ -313,7 +303,8 @@ static int Adas_AcceptCan(AdasInputs *in, uint16_t id, uint8_t dlc,
 
 static uint8_t Adas_Level(uint16_t cm)
 {
-    return cm <= ADAS_LEVEL_VERY_NEAR_CM ? 3U : (cm <= ADAS_LEVEL_NEAR_CM ? 2U : 1U);
+    if (cm > ADAS_LEVEL_CLEAR_CM) return 0U;
+    return cm <= ADAS_LEVEL_VERY_NEAR_CM ? 1U : (cm <= ADAS_LEVEL_NEAR_CM ? 2U : 3U);
 }
 
 static void Adas_EncodeSonar(const AdasInputs *in, uint32_t nowMs, uint8_t data[6])
@@ -371,31 +362,9 @@ static AdasReason InputFault(const AdasInputs *in, uint32_t now)
 static void UpdateFront(AdasController *s, const AdasInputs *in, int valid)
 {
     const AdasRange *f = &in->range[ADAS_FRONT];
-    if (!valid) {
-        s->havePreviousFront = 0U;
-        s->closeCount = 0U; s->clearCount = 0U; s->ttcMs = UINT16_MAX;
-        return;
-    }
+    if (!valid) { s->clearCount = 0U; return; }
     if (s->frontSeq == f->sequence) return;
     s->frontSeq = f->sequence;
-    s->ttcMs = UINT16_MAX;
-    if (s->havePreviousFront) {
-        uint32_t dt = f->atMs - s->previousFrontAtMs;
-        if (dt >= 60U && dt <= ADAS_FRONT_TIMEOUT_MS && s->previousFrontCm > f->rawCm) {
-            uint32_t closing = ((uint32_t)s->previousFrontCm - f->rawCm) * 1000U / dt;
-            if (closing >= 20U) {
-                uint32_t ttc = (uint32_t)f->rawCm * 1000U / closing;
-                s->ttcMs = ttc >= UINT16_MAX ? UINT16_MAX : (uint16_t)ttc;
-            }
-        }
-    }
-    s->previousFrontCm = f->rawCm;
-    s->previousFrontAtMs = f->atMs;
-    s->havePreviousFront = 1U;
-    if (f->rawCm <= ADAS_AEB_BRAKE_CM ||
-        (f->rawCm <= ADAS_AEB_BRAKE_CM && s->ttcMs <= ADAS_AEB_TTC_BRAKE_MS)) {
-        if (s->closeCount < 3U) ++s->closeCount;
-    } else s->closeCount = 0U;
     if (f->rawCm >= ADAS_AEB_RELEASE_CM && f->cm >= ADAS_AEB_RELEASE_CM) {
         if (s->clearCount < ADAS_AEB_CLEAR_SAMPLES) ++s->clearCount;
     } else s->clearCount = 0U;
@@ -408,172 +377,109 @@ static void StepAeb(AdasController *s, const AdasInputs *in, uint32_t now,
     int enabled = !in->modeSeen || (in->mode & ADAS_MODE_AEB) != 0U;
     int moving = in->speedKmh > ADAS_STOP_SPEED_KMH ||
                  (in->driverValid && in->pedalPct > 2U);
-    int danger = frontValid && moving &&
-                 (f->rawCm <= ADAS_AEB_IMMEDIATE_CM || s->closeCount >= 2U);
 
     if (s->aeb == AEB_BRAKING) {
-        /* Neither an echo timeout, a mode toggle nor our own 0x011 feedback
-         * may release a latched intervention. Driver brake comes from merged 0x021. */
+        /* Lost Echo and an OFF button cannot release an asserted brake.
+         * Require a clear path plus release of the driver's accelerator. */
         if (fault == ADAS_OK && frontValid && s->clearCount >= ADAS_AEB_CLEAR_SAMPLES &&
             now - s->aebAtMs >= ADAS_AEB_MIN_HOLD_MS && in->speedKmh <= ADAS_STOP_SPEED_KMH &&
             (in->pedalPct <= 2U || in->pedalBrake != 0U)) {
-            s->aeb = AEB_RECOVERY;
-            s->recoveryAtMs = now;
+            s->aeb = AEB_RECOVERY; s->recoveryAtMs = now;
         }
         return;
     }
     if (!enabled) { s->aeb = AEB_OFF; return; }
     if (fault != ADAS_OK || !frontValid) { s->aeb = AEB_FAULT; return; }
-    if (danger) {
+    if (moving && f->rawCm <= ADAS_AEB_IMMEDIATE_CM) {
         s->aeb = AEB_BRAKING; s->aebAtMs = now; s->clearCount = 0U;
         s->ccBlocked = 1U; s->accBlocked = 1U;
         s->blockedReason = ADAS_AEB_INTERVENTION;
         return;
     }
     if (s->aeb == AEB_RECOVERY && now - s->recoveryAtMs < ADAS_AEB_RECOVERY_MS) return;
-    s->aeb = moving && f->rawCm <= ADAS_AEB_WARN_CM
-             ? AEB_WARNING : AEB_MONITOR;
+    s->aeb = moving && f->rawCm <= ADAS_AEB_WARN_CM ? AEB_WARNING : AEB_MONITOR;
 }
 
-static int PedalOverride(const AdasController *s, const AdasInputs *in)
-{
-    return (uint32_t)in->pedalPct >= (uint32_t)s->pedalBaseline + ADAS_OVERRIDE_ENTER_PCT;
-}
-
-static int PedalReleased(const AdasController *s, const AdasInputs *in)
-{
-    return (uint32_t)in->pedalPct <= (uint32_t)s->pedalBaseline + ADAS_OVERRIDE_EXIT_PCT;
-}
-
-static uint8_t Ramp(AdasController *s, uint8_t target, uint32_t dt)
-{
-    int32_t wanted = (int32_t)target * 1000;
-    int32_t rate = (int32_t)(target * 1000U >= (uint32_t)s->rampMilliKmh
-                            ? ADAS_ACCEL_KMH_PER_S : ADAS_DECEL_KMH_PER_S);
-    int32_t step = rate * (int32_t)dt;
-    if (wanted > s->rampMilliKmh) {
-        s->rampMilliKmh += step;
-        if (s->rampMilliKmh > wanted) s->rampMilliKmh = wanted;
-    } else {
-        s->rampMilliKmh -= step;
-        if (s->rampMilliKmh < wanted) s->rampMilliKmh = wanted;
-    }
-    return (uint8_t)(s->rampMilliKmh / 1000);
-}
-
-static void StepCc(AdasController *s, const AdasInputs *in, uint32_t now,
-                   uint32_t dt, AdasOutput *out)
+static void StepCc(AdasController *s, const AdasInputs *in, AdasOutput *out)
 {
     if (s->cc == CC_OFF || s->cc == CC_STANDBY) {
         s->cc = CC_STANDBY;
-        if (in->speedKmh < ADAS_CC_MIN_KMH || in->speedKmh > ADAS_CC_MAX_KMH) {
+        if (in->speedKmh < ADAS_CC_MIN_KMH) {
+            s->ccBlocked = 1U;
+            s->blockedReason = ADAS_SET_SPEED_RANGE;
             out->reason = ADAS_SET_SPEED_RANGE;
             return;
         }
-        s->setKmh = in->speedKmh; s->pedalBaseline = in->pedalPct;
-        s->rampMilliKmh = (int32_t)in->speedKmh * 1000;
+        s->setKmh = in->speedKmh;
+        /* Compare pedal PWM demand with the duty already carrying the motor.
+         * The larger capture value also tolerates selection during a PWM ramp. */
+        s->ccReferenceDutyPct = in->appliedDutyPct > in->driverDutyPct
+                               ? in->appliedDutyPct : in->driverDutyPct;
         s->cc = CC_ACTIVE;
     }
-    if (s->cc == CC_ACTIVE && PedalOverride(s, in)) {
-        s->cc = CC_OVERRIDE; s->overrideAtMs = now;
+    if ((uint32_t)in->driverDutyPct >
+        (uint32_t)s->ccReferenceDutyPct + ADAS_CC_PEDAL_MARGIN_PCT) {
+        s->cc = CC_SUSPENDED; s->ccBlocked = 1U;
+        s->blockedReason = ADAS_DRIVER_ACCEL;
+        out->reason = ADAS_DRIVER_ACCEL;
+        return;
     }
-    if (s->cc == CC_OVERRIDE) {
-        if (PedalReleased(s, in)) {
-            s->cc = CC_ACTIVE;
-            s->rampMilliKmh = (int32_t)in->speedKmh * 1000;
-        } else if (now - s->overrideAtMs >= ADAS_OVERRIDE_MAX_MS) {
-            s->cc = CC_SUSPENDED; s->ccBlocked = 1U;
-            s->blockedReason = ADAS_OVERRIDE_TIMEOUT;
-            out->reason = ADAS_OVERRIDE_TIMEOUT;
-            return;
-        } else { out->flags |= ADAS_FLAG_OVERRIDE; return; }
-    }
-    if (s->cc == CC_ACTIVE) {
-        out->flags |= ADAS_FLAG_AUTHORITY;
-        out->targetKmh = Ramp(s, s->setKmh, dt);
-    }
+    out->flags |= ADAS_FLAG_AUTHORITY;
+    out->targetKmh = s->setKmh;
 }
 
 static void StepAcc(AdasController *s, const AdasInputs *in, uint32_t now,
-                    uint32_t dt, AdasOutput *out)
+                    AdasOutput *out)
 {
     const AdasRange *f = &in->range[ADAS_FRONT];
     uint16_t distance = f->rawCm < f->cm ? f->rawCm : f->cm;
-    uint32_t cap;
-    int clear = distance >= ADAS_ACC_RESTART_CM;
-    if (!clear) s->clearTiming = 0U;
-    else if (!s->clearTiming) { s->clearTiming = 1U; s->clearAtMs = now; }
-    clear = clear && now - s->clearAtMs >= ADAS_ACC_CLEAR_MS;
+    int clear = distance >= ADAS_ACC_STOP_CM;
 
-    if (s->acc == ACC_OFF || s->acc == ACC_STANDBY) {
-        s->acc = ACC_STANDBY;
-        if (in->speedKmh < ADAS_ACC_MIN_SET_KMH) {
-            out->reason = ADAS_SET_SPEED_RANGE;
+    if (s->acc == ACC_HOLD) {
+        /* A fresh increase after entering HOLD acknowledges restart.
+         * A held pedal or a tap while the path is blocked cannot launch later. */
+        if (s->holdDriverAtMs != in->driverAtMs) {
+            s->holdDriverAtMs = in->driverAtMs;
+            if (in->pedalAdc < s->holdPedalAdc) s->holdPedalAdc = in->pedalAdc;
+            if ((uint32_t)in->pedalAdc > (uint32_t)s->holdPedalAdc + ADAS_HOLD_PEDAL_DELTA_ADC) {
+                s->holdPedalAdc = in->pedalAdc;
+                if (clear) s->acc = ACC_CRUISE;
+            }
+        }
+        if (s->acc == ACC_HOLD) {
+            out->flags |= ADAS_FLAG_AUTHORITY | ADAS_FLAG_HOLD;
+            out->brake = 1U;
             return;
         }
-        s->setKmh = LimitSpeed(in->speedKmh, ADAS_ACC_MIN_SET_KMH, ADAS_ACC_MAX_KMH);
-        s->pedalBaseline = in->pedalPct;
-        s->rampMilliKmh = (int32_t)in->speedKmh * 1000;
-        s->stoppedTiming = 0U;
+    }
+
+    if (s->acc == ACC_STOPPED) {
+        /* The 3 s deadline wins if a clear sample arrives exactly at expiry. */
+        if (now - s->stopAtMs >= ADAS_ACC_AUTO_RESUME_MS) {
+            s->acc = ACC_HOLD;
+            s->holdPedalAdc = in->pedalAdc;
+            s->holdDriverAtMs = in->driverAtMs;
+            out->flags |= ADAS_FLAG_AUTHORITY | ADAS_FLAG_HOLD;
+            out->brake = 1U;
+            return;
+        }
+        if (!clear) {
+            out->flags |= ADAS_FLAG_AUTHORITY;
+            out->brake = 1U;
+            return;
+        }
         s->acc = ACC_CRUISE;
     }
-    if ((s->acc == ACC_CRUISE || s->acc == ACC_FOLLOW) && PedalOverride(s, in)) {
-        s->acc = ACC_OVERRIDE; s->overrideAtMs = now;
+
+    if (!clear) {
+        s->acc = ACC_STOPPED; s->stopAtMs = now;
+        out->flags |= ADAS_FLAG_AUTHORITY; out->brake = 1U;
+        return;
     }
-    if (s->acc == ACC_OVERRIDE) {
-        if (PedalReleased(s, in)) {
-            s->acc = ACC_CRUISE;
-            s->rampMilliKmh = (int32_t)in->speedKmh * 1000;
-        } else if (now - s->overrideAtMs >= ADAS_OVERRIDE_MAX_MS) {
-            s->acc = ACC_SUSPENDED; s->accBlocked = 1U;
-            s->blockedReason = ADAS_OVERRIDE_TIMEOUT;
-            out->reason = ADAS_OVERRIDE_TIMEOUT;
-            return;
-        } else { out->flags |= ADAS_FLAG_OVERRIDE; return; }
-    }
-    if (s->acc == ACC_HOLD) {
-        if (PedalReleased(s, in)) s->holdPedalArmed = 1U;
-        if (s->holdPedalArmed && PedalOverride(s, in) && clear) {
-            s->acc = ACC_CRUISE; s->stoppedTiming = 0U;
-            s->pedalBaseline = in->pedalPct; s->rampMilliKmh = 0;
-        } else {
-            out->flags |= ADAS_FLAG_AUTHORITY | ADAS_FLAG_HOLD;
-            out->brake = 1U; return;
-        }
-    }
-    if (distance <= ADAS_ACC_STOP_CM || s->acc == ACC_STOPPING || s->acc == ACC_STOPPED) {
-        out->flags |= ADAS_FLAG_AUTHORITY;
-        if (in->speedKmh <= ADAS_STOP_SPEED_KMH) {
-            s->acc = ACC_STOPPED;
-            if (!s->stoppedTiming) { s->stopAtMs = now; s->stoppedTiming = 1U; }
-            if (now - s->stopAtMs >= ADAS_ACC_AUTO_RESUME_MS) {
-                s->acc = ACC_HOLD; s->holdPedalArmed = (uint8_t)PedalReleased(s, in);
-                out->flags |= ADAS_FLAG_HOLD;
-            } else if (clear) { s->acc = ACC_CRUISE; s->stoppedTiming = 0U; }
-        } else s->acc = ACC_STOPPING;
-        if (s->acc != ACC_CRUISE) {
-            out->brake = 1U; s->rampMilliKmh = 0; return;
-        }
-    }
-    /* Distance headway policy for the scaled bench, capped at the captured set speed. */
-    cap = distance > ADAS_ACC_STOP_CM
-          ? (uint32_t)(distance - ADAS_ACC_STOP_CM) * 36U * ADAS_MODEL_DISTANCE_SCALE / ADAS_ACC_HEADWAY_MS
-          : 0U;
-    if (cap > s->setKmh) cap = s->setKmh;
-    if (cap < s->setKmh) s->acc = ACC_FOLLOW;
-    else {
-        uint32_t gapAtSet = ADAS_ACC_STOP_CM +
-            ((uint32_t)s->setKmh * ADAS_ACC_HEADWAY_MS + 36U * ADAS_MODEL_DISTANCE_SCALE - 1U) /
-            (36U * ADAS_MODEL_DISTANCE_SCALE);
-        if (s->acc != ACC_FOLLOW || distance >= gapAtSet + 5U) s->acc = ACC_CRUISE;
-    }
+    s->acc = distance > ADAS_ACC_FREE_CM ? ACC_CRUISE : ACC_FOLLOW;
+    s->setKmh = s->acc == ACC_CRUISE ? ADAS_ACC_FREE_KMH : ADAS_ACC_CRAWL_KMH;
     out->flags |= ADAS_FLAG_AUTHORITY;
-    out->targetKmh = Ramp(s, (uint8_t)cap, dt);
-    /* A smaller gap is a hard upper bound; comfort ramp must not defeat it. */
-    if (out->targetKmh > cap) {
-        out->targetKmh = (uint8_t)cap;
-        s->rampMilliKmh = (int32_t)cap * 1000;
-    }
+    out->targetKmh = s->setKmh;
 }
 
 static void Adas_Step(AdasController *s, const AdasInputs *in, uint32_t nowMs, AdasOutput *out)
@@ -583,8 +489,6 @@ static void Adas_Step(AdasController *s, const AdasInputs *in, uint32_t nowMs, A
     int frontValid = Fresh(f->valid, nowMs, f->atMs, ADAS_FRONT_TIMEOUT_MS);
     uint8_t selected = in->mode & 3U;
     int brakeEvent = in->pedalBrake || in->brakePressSeq != s->lastBrakeSeq;
-    uint32_t dt = nowMs - s->lastStepMs;
-    if (dt > ADAS_CONTROL_WATCH_MS) dt = ADAS_CONTROL_WATCH_MS;
     s->lastStepMs = nowMs;
     s->lastBrakeSeq = in->brakePressSeq;
     memset(out, 0, sizeof(*out));
@@ -611,7 +515,7 @@ static void Adas_Step(AdasController *s, const AdasInputs *in, uint32_t nowMs, A
         s->ccBlocked = 1U; s->accBlocked = 1U; s->blockedReason = ADAS_DRIVER_BRAKE;
     }
     if (selected == 0U) {
-        s->cc = CC_OFF; s->acc = ACC_OFF; s->clearTiming = 0U;
+        s->cc = CC_OFF; s->acc = ACC_OFF;
         s->setKmh = 0U;
         s->accBrakeLatched = 0U;
         if (fault != ADAS_OK) {
@@ -627,7 +531,7 @@ static void Adas_Step(AdasController *s, const AdasInputs *in, uint32_t nowMs, A
     if (selected == ADAS_MODE_ACC && !frontValid && fault == ADAS_OK)
         fault = ADAS_BAD_FRONT;
     if (selected == ADAS_MODE_CC) {
-        s->acc = ACC_OFF; s->accBrakeLatched = 0U; s->clearTiming = 0U;
+        s->acc = ACC_OFF; s->accBrakeLatched = 0U;
     }
     else s->cc = CC_OFF;
     if (fault != ADAS_OK) {
@@ -662,9 +566,9 @@ static void Adas_Step(AdasController *s, const AdasInputs *in, uint32_t nowMs, A
         }
         goto done;
     }
-    if (selected == ADAS_MODE_CC) StepCc(s, in, nowMs, dt, out);
+    if (selected == ADAS_MODE_CC) StepCc(s, in, out);
     else {
-        StepAcc(s, in, nowMs, dt, out);
+        StepAcc(s, in, nowMs, out);
         s->accBrakeLatched = out->brake;
     }
 done:
