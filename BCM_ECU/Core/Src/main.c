@@ -138,6 +138,7 @@ typedef struct
 #define BCM_CAN_ADAS_BRAKE         0x010U
 #define BCM_CAN_ECM_BRAKE          0x011U
 #define BCM_CAN_DRIVER_INPUT       0x021U
+#define BCM_CAN_ADAS_STATUS        0x051U
 #define BCM_DRIVER_TIMEOUT_MS      200U
 #define BCM_CAN_SONAR              0x030U
 #define BCM_CAN_ADAS_MODE          0x050U
@@ -182,15 +183,17 @@ typedef struct
 #define BCM_SONAR_DLC              6U
 #define BCM_DISTANCE_INVALID       255U
 #define BCM_SONAR_LEVEL_INVALID    255U
-#define BCM_SONAR_LEVEL_FAR        1U
+#define BCM_SONAR_LEVEL_CLEAR      0U
+#define BCM_SONAR_LEVEL_FAR        3U
 #define BCM_SONAR_LEVEL_NEAR       2U
-#define BCM_SONAR_LEVEL_VERY_NEAR  3U
-#define BCM_SONAR_WARN_CM          50U
-#define BCM_SONAR_VERY_NEAR_CM     20U
+#define BCM_SONAR_LEVEL_VERY_NEAR  1U
+#define BCM_SONAR_FAR_CM           50U
+#define BCM_SONAR_WARN_CM          20U
+#define BCM_SONAR_VERY_NEAR_CM     10U
 #define BCM_SONAR_SLOW_PERIOD_MS   800U
 #define BCM_SONAR_FAST_PERIOD_MS   250U
 #define BCM_SONAR_FAR_PERIOD_MS    1400U
-#define BCM_SONAR_AUDIBLE_MAX_CM   100U
+#define BCM_SONAR_AUDIBLE_MAX_CM   50U
 #define BCM_SONAR_BEEP_ON_MS       100U
 
 #define BCM_EVENT_BRAKE            (1UL << 8)
@@ -352,6 +355,7 @@ static void Bcm_CanStart(void)
     bcmDiagnostics.startupError = BCM_START_CAN;
     Bcm_CanFilterPair(0U, BCM_CAN_ADAS_BRAKE, BCM_CAN_ECM_BRAKE);
     Bcm_CanFilterPair(1U, BCM_CAN_SONAR, BCM_CAN_DRIVER_INPUT);
+    Bcm_CanFilterPair(2U, BCM_CAN_ADAS_STATUS, BCM_CAN_ADAS_STATUS);
     if (HAL_CAN_Start(&hcan) != HAL_OK ||
         HAL_CAN_ActivateNotification(&hcan, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK)
         Error_Handler();
@@ -402,9 +406,25 @@ static void Bcm_SendPeriodic(BcmPeriodicTx *tx, uint16_t id, uint8_t value,
 static void Bcm_BrakeAccept(BcmBrake *brake, const BcmCanFrame *frame)
 {
     BcmBrakeSource *source;
+    if (frame->id == BCM_CAN_ADAS_STATUS)
+    {
+        /* AEB and driver acceleration cancel the selected cruise mode.
+         * ACC Stop & Go braking preserves its selection and timer. */
+        if (frame->length != 8U || frame->bytes[0] != 3U ||
+            frame->bytes[1] > 5U || frame->bytes[2] > 9U || frame->bytes[3] > 5U ||
+            (frame->bytes[4] & 0xC0U) != 0U || frame->bytes[5] > 240U ||
+            frame->bytes[6] > 240U || frame->bytes[7] > 13U)
+        {
+            ++bcmDiagnostics.rejectedBrakeFrames;
+            return;
+        }
+        if (frame->bytes[3] == 3U || (frame->bytes[1] == 4U && frame->bytes[7] == 9U))
+            (void)xTaskNotify((TaskHandle_t)AdasModeTaskHandle, BCM_EVENT_BRAKE, eSetBits);
+        return;
+    }
     if (frame->id == BCM_CAN_DRIVER_INPUT)
     {
-        if (frame->length != 4U || (frame->bytes[2] > 100U && frame->bytes[2] != 0xFFU) || frame->bytes[3] > 1U)
+        if (frame->length != 8U || (frame->bytes[2] > 100U && frame->bytes[2] != 0xFFU) || frame->bytes[3] > 1U)
         {
             ++bcmDiagnostics.rejectedBrakeFrames;
             return;
@@ -552,7 +572,8 @@ static uint8_t Bcm_SonarLevelForDistance(uint8_t cm)
     if (cm == BCM_DISTANCE_INVALID) return BCM_SONAR_LEVEL_INVALID;
     if (cm <= BCM_SONAR_VERY_NEAR_CM) return BCM_SONAR_LEVEL_VERY_NEAR;
     if (cm <= BCM_SONAR_WARN_CM) return BCM_SONAR_LEVEL_NEAR;
-    return BCM_SONAR_LEVEL_FAR;
+    if (cm <= BCM_SONAR_FAR_CM) return BCM_SONAR_LEVEL_FAR;
+    return BCM_SONAR_LEVEL_CLEAR;
 }
 
 static uint8_t Bcm_SonarDecode(const BcmCanFrame *frame, uint8_t *sensorLevel,
@@ -618,7 +639,7 @@ static void Bcm_BlindSpotStep(BcmBlindSpot *blind, TickType_t now)
         {
             if (blind->distance[i] <= BCM_SONAR_AUDIBLE_MAX_CM &&
                 blind->sensorLevel[i] != BCM_SONAR_LEVEL_INVALID &&
-                (level == BCM_SONAR_LEVEL_INVALID || blind->sensorLevel[i] > level))
+                (level == BCM_SONAR_LEVEL_INVALID || blind->sensorLevel[i] < level))
                 level = blind->sensorLevel[i];
         }
     }
@@ -630,7 +651,7 @@ static void Bcm_BlindSpotStep(BcmBlindSpot *blind, TickType_t now)
     if (level != BCM_SONAR_LEVEL_INVALID)
     {
         static const uint16_t periodMs[] = {
-            0U, BCM_SONAR_FAR_PERIOD_MS, BCM_SONAR_SLOW_PERIOD_MS, BCM_SONAR_FAST_PERIOD_MS
+            0U, BCM_SONAR_FAST_PERIOD_MS, BCM_SONAR_SLOW_PERIOD_MS, BCM_SONAR_FAR_PERIOD_MS
         };
         period = BCM_TICKS(periodMs[level]);
         elapsed = (TickType_t)(now - blind->phaseAt);
@@ -1006,7 +1027,8 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *can)
         frame.id = (uint16_t)header.StdId;
         frame.length = (uint8_t)header.DLC;
         frame.receivedAt = xTaskGetTickCountFromISR();
-        if (frame.id == BCM_CAN_ECM_BRAKE || frame.id == BCM_CAN_ADAS_BRAKE || frame.id == BCM_CAN_DRIVER_INPUT)
+        if (frame.id == BCM_CAN_ECM_BRAKE || frame.id == BCM_CAN_ADAS_BRAKE || frame.id == BCM_CAN_DRIVER_INPUT ||
+            frame.id == BCM_CAN_ADAS_STATUS)
         {
             if (xQueueSendFromISR(bcmBrakeQueue, &frame, &wake) != pdPASS)
             {
