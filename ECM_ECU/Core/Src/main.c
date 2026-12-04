@@ -124,6 +124,12 @@ typedef enum
 #define ECM_MOTOR_REVERSE_PIN     GPIO_PIN_1
 #define ECM_MAX_DUTY              1000U    /* permille, initial bench limit */
 #define ECM_DUTY_RISE_PER_STEP    20U
+#define ECM_CRUISE_KP             2.50f   /* PWM permille per RPM, initial bench gains. */
+#define ECM_CRUISE_KI             2.00f   /* PWM permille per RPM-second. */
+#define ECM_CRUISE_CAPTURE_KMH    5.0f
+#define ECM_CRUISE_STOP_RPM       2.0f
+#define ECM_START_KICK_WINDOW_MS  450U    /* Includes the existing 2%/10ms rise ramp. */
+#define ECM_START_KICK_HOLD_MS    200U
 #define ECM_DUTY_FULL             1000U
 #define ECM_MIN_RUN_DUTY          420U    /* ~42% PWM (vu?t ngu?ng ma sát tinh 1.394V) */
 
@@ -202,6 +208,9 @@ static volatile uint8_t driverBrakeStatus; /* Physical pedal only, never ADAS fe
 /* Writable only by the control task after startup. */
 static uint16_t appliedDuty;
 static float cruiseIntegral;
+static uint8_t cruiseStartKick;
+static uint8_t cruiseKickAtDuty;
+static TickType_t cruiseKickStartedAt, cruiseKickAtDutyAt;
 static volatile EcmStartupError ecmStartupError;
 /* USER CODE END PV */
 
@@ -422,33 +431,58 @@ static float Ecm_ClampFloat(float value, float low, float high)
     return value;
 }
 
+static uint16_t Ecm_PedalDuty(const EcmAnalog *input)
+{
+    if (!input->valid || input->throttle <= ECM_THROTTLE_IDLE_ADC) return 0U;
+    return ECM_MIN_RUN_DUTY + Ecm_Scale(input->throttle, ECM_THROTTLE_IDLE_ADC,
+                                       ECM_THROTTLE_FULL_ADC, ECM_MAX_DUTY - ECM_MIN_RUN_DUTY);
+}
+
+static void Ecm_SeedCruiseIntegral(uint8_t requestKmh, float actualRpm)
+{
+    float magnitude = actualRpm < 0.0f ? -actualRpm : actualRpm;
+    float actualKmh = magnitude * ECM_MODEL_SPEED_MAX_KMH / ECM_MODEL_RPM_AT_MAX_SPEED;
+    float error = requestKmh * ECM_MODEL_RPM_AT_MAX_SPEED / ECM_MODEL_SPEED_MAX_KMH - magnitude;
+    float difference = actualKmh - requestKmh;
+    if (difference < 0.0f) difference = -difference;
+    /* Capture CC from its running PWM. A lower ACC target must first coast
+     * instead of preserving the driver's former, faster duty. */
+    cruiseIntegral = difference <= ECM_CRUISE_CAPTURE_KMH
+        ? Ecm_ClampFloat((float)appliedDuty - (float)requestKmh * ECM_MAX_DUTY / ECM_MODEL_SPEED_MAX_KMH
+                         - ECM_CRUISE_KP * error, -(float)ECM_MAX_DUTY, (float)ECM_MAX_DUTY)
+        : 0.0f;
+}
+
 static uint16_t Ecm_CruiseDuty(uint8_t requestKmh, float actualRpm, TickType_t elapsed)
 {
-    float requestedRpm = (ECM_MODEL_RPM_AT_MAX_SPEED / ECM_MODEL_SPEED_MAX_KMH) * requestKmh;
-    float speedMagnitude = actualRpm < 0.0f ? -actualRpm : actualRpm;
-    float error = requestedRpm - speedMagnitude;
-    float feedForward = ((float)ECM_MAX_DUTY / ECM_MODEL_SPEED_MAX_KMH) * requestKmh;
-    float proportional = 0.40f * error;
+    float magnitude = actualRpm < 0.0f ? -actualRpm : actualRpm;
+    float error = requestKmh * ECM_MODEL_RPM_AT_MAX_SPEED / ECM_MODEL_SPEED_MAX_KMH - magnitude;
+    float feedForward = (float)requestKmh * ECM_MAX_DUTY / ECM_MODEL_SPEED_MAX_KMH;
+    float proportional = ECM_CRUISE_KP * error;
     float output = feedForward + proportional + cruiseIntegral;
-    if (requestKmh == 0U) return 0U;
-
-    /* Initial bench gains. Integrate only when doing so will not wind up the output. */
-    if ((output > 0.0f && output < ECM_MAX_DUTY) ||
-        (output <= 0.0f && error > 0.0f) ||
-        (output >= ECM_MAX_DUTY && error < 0.0f))
-    {
-        cruiseIntegral = Ecm_ClampFloat(
-            cruiseIntegral + 0.10f * error * (float)elapsed / (float)configTICK_RATE_HZ,
-            -(float)ECM_MAX_DUTY, (float)ECM_MAX_DUTY);
+    TickType_t now = xTaskGetTickCount();
+    if (!requestKmh) { cruiseStartKick = 0U; cruiseIntegral = 0.0f; return 0U; }
+    if (cruiseStartKick) {
+        if (!cruiseKickAtDuty && appliedDuty >= ECM_MIN_RUN_DUTY) {
+            cruiseKickAtDuty = 1U;
+            cruiseKickAtDutyAt = now;
+        }
+        if ((TickType_t)(now - cruiseKickStartedAt) < ECM_TICKS(ECM_START_KICK_WINDOW_MS) &&
+            (!cruiseKickAtDuty || (TickType_t)(now - cruiseKickAtDutyAt) < ECM_TICKS(ECM_START_KICK_HOLD_MS)))
+            return ECM_MIN_RUN_DUTY;
+        cruiseStartKick = 0U;
+        Ecm_SeedCruiseIntegral(requestKmh, actualRpm);
+        output = feedForward + proportional + cruiseIntegral;
     }
-
-    /* Convert the PI effort through the same motor dead zone as the pedal.
-     * Zero effort must still coast, including when following a slower target. */
-    uint16_t effort = (uint16_t)(Ecm_ClampFloat(feedForward + proportional + cruiseIntegral,
-                                               0.0f, (float)ECM_MAX_DUTY) + 0.5f);
-    if (effort == 0U) return 0U;
-    return ECM_MIN_RUN_DUTY + Ecm_Scale(effort, 0U, ECM_MAX_DUTY,
-                                        ECM_MAX_DUTY - ECM_MIN_RUN_DUTY);
+    if ((output > 0.0f && output < ECM_MAX_DUTY) ||
+        (output <= 0.0f && error > 0.0f) || (output >= ECM_MAX_DUTY && error < 0.0f)) {
+        cruiseIntegral = Ecm_ClampFloat(cruiseIntegral + ECM_CRUISE_KI * error *
+            (float)elapsed / (float)configTICK_RATE_HZ, -(float)ECM_MAX_DUTY, (float)ECM_MAX_DUTY);
+    }
+    /* Once moving, the speed controller can use PWM below the starting duty.
+     * This allows the 30/50 km/h bench targets to regulate at low shaft RPM. */
+    return (uint16_t)(Ecm_ClampFloat(feedForward + proportional + cruiseIntegral,
+                                   0.0f, (float)ECM_MAX_DUTY) + 0.5f);
 }
 
 /* A single 020 selects local ADC or the ADAS speed target. 051 is display only. */
@@ -474,13 +508,10 @@ static uint8_t Ecm_DriveTarget(const EcmAdas *adas)
 static void Ecm_BeginCruise(uint8_t requestKmh, float actualRpm)
 {
     float magnitude = actualRpm < 0.0f ? -actualRpm : actualRpm;
-    float error = requestKmh * ECM_MODEL_RPM_AT_MAX_SPEED / ECM_MODEL_SPEED_MAX_KMH - magnitude;
-    float effort = appliedDuty > ECM_MIN_RUN_DUTY
-        ? (float)(appliedDuty - ECM_MIN_RUN_DUTY) * ECM_MAX_DUTY / (ECM_MAX_DUTY - ECM_MIN_RUN_DUTY)
-        : (appliedDuty != 0U ? 1.0f : 0.0f);
-    /* At capture, the PI starts from the PWM that was already turning the motor. */
-    cruiseIntegral = Ecm_ClampFloat(effort - (float)requestKmh * ECM_MAX_DUTY / ECM_MODEL_SPEED_MAX_KMH
-                                  - 0.40f * error, -(float)ECM_MAX_DUTY, (float)ECM_MAX_DUTY);
+    Ecm_SeedCruiseIntegral(requestKmh, actualRpm);
+    cruiseStartKick = requestKmh != 0U && magnitude <= ECM_CRUISE_STOP_RPM;
+    cruiseKickStartedAt = xTaskGetTickCount();
+    cruiseKickAtDuty = 0U;
 }
 
 static void Ecm_ControlTask(void *argument)
@@ -490,7 +521,9 @@ static void Ecm_ControlTask(void *argument)
     TickType_t rawBrakeAt = 0U;
     uint8_t rawBrakeHeld = 0U;
     uint8_t brakeHeld = 0U;
-    uint8_t cruiseWasActive = 0U;
+    uint8_t previousCruiseControl = 0U;
+    uint8_t cruiseHandoverPending = 0U;
+    uint8_t previousCruiseTarget = 0U;
     (void)argument;
 
     appInterruptsReady = 1U;
@@ -554,16 +587,31 @@ static void Ecm_ControlTask(void *argument)
 
         authority = Ecm_AdasAuthority(&adas, now);
         cruise = authority == 1U;
-        if (cruise && !cruiseWasActive) Ecm_BeginCruise(Ecm_DriveTarget(&adas), speed.rpm);
-        else if (!cruise) cruiseIntegral = 0.0f;
-        cruiseWasActive = cruise;
+        if (cruise && (adas.control != previousCruiseControl ||
+                       (!previousCruiseTarget && Ecm_DriveTarget(&adas))))
+            cruiseHandoverPending = 1U;
+        else if (!cruise) {
+            cruiseHandoverPending = 0U;
+            cruiseIntegral = 0.0f;
+            cruiseStartKick = 0U;
+        }
+        previousCruiseTarget = cruise ? Ecm_DriveTarget(&adas) : 0U;
+        previousCruiseControl = cruise ? adas.control : 0U;
         stoppedByInput = brakeHeld != 0U || input.valid == 0U || authority == 2U ||
                          (cruise != 0U && speed.valid == 0U);
 
         if (stoppedByInput != 0U)
         {
             cruiseIntegral = 0.0f;
+            cruiseStartKick = 0U;
             Ecm_MotorDrive(ECM_DRIVE_OFF, 0U);
+        }
+        else if (cruiseHandoverPending)
+        {
+            /* STOP release may arrive before the short brake-release hold ends.
+             * Consume the handover only when propulsion is actually allowed. */
+            Ecm_BeginCruise(Ecm_DriveTarget(&adas), speed.rpm);
+            cruiseHandoverPending = 0U;
         }
 
         if (elapsed >= ECM_TICKS(ECM_CONTROL_MS))
@@ -578,17 +626,7 @@ static void Ecm_ControlTask(void *argument)
                 {
                     desired = Ecm_CruiseDuty(Ecm_DriveTarget(&adas), speed.rpm, elapsed);
                 }
-                else if (input.throttle <= ECM_THROTTLE_IDLE_ADC)
-                {
-                    desired = 0U;
-                }
-                else
-                {
-                    desired = (uint16_t)(ECM_MIN_RUN_DUTY +
-                              Ecm_Scale(input.throttle, ECM_THROTTLE_IDLE_ADC,
-                                        ECM_THROTTLE_FULL_ADC,
-                                        ECM_MAX_DUTY - ECM_MIN_RUN_DUTY));
-                }
+                else desired = Ecm_PedalDuty(&input);
                 if (desired > appliedDuty + ECM_DUTY_RISE_PER_STEP)
                     desired = (uint16_t)(appliedDuty + ECM_DUTY_RISE_PER_STEP);
                 /* Recheck urgent input after calculating the duty. A CAN or GPIO
@@ -600,11 +638,17 @@ static void Ecm_ControlTask(void *argument)
                     latest.brake || latest.brakePulse || latestAuthority != authority ||
                     (cruise && latest.control != adas.control))
                 {
+                    cruiseStartKick = 0U;
                     Ecm_MotorDrive(ECM_DRIVE_OFF, 0U);
                 }
                 else
                 {
-                    if (cruise && Ecm_DriveTarget(&latest) < Ecm_DriveTarget(&adas) &&
+                    if (cruise && Ecm_DriveTarget(&latest) == 0U) {
+                        desired = 0U;
+                        cruiseStartKick = 0U;
+                        cruiseIntegral = 0.0f;
+                    }
+                    else if (cruise && Ecm_DriveTarget(&latest) < Ecm_DriveTarget(&adas) &&
                         desired > appliedDuty) desired = appliedDuty;
                     Ecm_MotorDrive(ECM_DRIVE_FORWARD, desired);
                 }
@@ -762,13 +806,15 @@ static void Ecm_BrakeTxTask(void *argument)
     {
         EcmAnalog input;
         EcmEncoder speed;
-        uint8_t feedback[4], brake, ok;
+        uint8_t feedback[8], brake, ok;
+        uint16_t duty;
         TickType_t now;
         taskENTER_CRITICAL();
         input = analogState;
         speed = encoderState;
         feedback[3] = driverBrakeStatus;
         brake = brakeStatus;
+        duty = appliedDuty;
         taskEXIT_CRITICAL();
         now = xTaskGetTickCount();
         feedback[0] = feedback[1] = ECM_SENSOR_UNAVAILABLE;
@@ -778,7 +824,16 @@ static void Ecm_BrakeTxTask(void *argument)
             (TickType_t)(now - input.updatedAt) < ECM_TICKS(ECM_INPUT_TIMEOUT_MS)
             ? (uint8_t)Ecm_Scale(input.throttle, ECM_THROTTLE_IDLE_ADC, ECM_THROTTLE_FULL_ADC, 100U)
             : ECM_SENSOR_UNAVAILABLE;
-        /* Physical brake survives an ADC/encoder fault in the same 021 frame. */
+        feedback[4] = feedback[5] = feedback[7] = ECM_SENSOR_UNAVAILABLE;
+        if (feedback[2] != ECM_SENSOR_UNAVAILABLE) {
+            feedback[4] = (uint8_t)input.throttle;
+            feedback[5] = (uint8_t)(input.throttle >> 8);
+            feedback[7] = (uint8_t)((Ecm_PedalDuty(&input) + 5U) / 10U);
+        }
+        feedback[6] = (uint8_t)((duty + 5U) / 10U);
+        /* 021 carries filtered ADC counts for the >50-count HOLD gesture,
+         * applied PWM and pedal demand for the CC cancellation margin.
+         * Physical brake remains available during ADC/encoder faults. */
         ok = Ecm_CanSend(ECM_CAN_BRAKE_STATUS, 1U, &brake);
         if (!Ecm_CanSend(ECM_CAN_SPEED_STATUS, sizeof(feedback), feedback)) ok = 0U;
         (void)ulTaskNotifyTake(pdTRUE, ECM_TICKS(ok ? ECM_DRIVER_FEEDBACK_MS : ECM_CAN_RETRY_MS));
