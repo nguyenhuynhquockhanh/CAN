@@ -664,9 +664,9 @@ static void Bcm_BlindSpotStep(BcmBlindSpot *blind, TickType_t now)
     }
     if (bcmDiagnostics.sonarStale == 0U)
     {
-        /* Blind spots use the two side sensors. Front collision is crossed
-         * out in the BCM design and belongs to ADAS. */
-        for (i = 0U; i < 3U; i += 2U)
+        /* One buzzer follows the nearest warning across left, front and right.
+         * Only ADAS decides whether the front distance requires braking. */
+        for (i = 0U; i < 3U; ++i)
         {
             if (blind->distance[i] <= BCM_SONAR_AUDIBLE_MAX_CM &&
                 blind->sensorLevel[i] != BCM_SONAR_LEVEL_INVALID &&

@@ -48,12 +48,12 @@ Các hệ số PI là hệ số bàn thử ban đầu. Cần đo RPM thực, PWM
 | Mức trong 030 | Khoảng cách | Hành vi |
 |---|---|---|
 | 0 | >50 cm | Không cảnh báo khoảng cách |
-| 3 | >20 đến 50 cm | Cảnh báo xa, còi bên chậm |
-| 2 | >10 đến 20 cm | Cảnh báo gần, còi bên trung bình |
-| 1 | 2 đến 10 cm | Cảnh báo gần nhất, còi bên nhanh; cảm biến trước xác nhận vùng AEB khi đang chuyển động |
+| 3 | >20 đến 50 cm | Cảnh báo xa, còi chậm |
+| 2 | >10 đến 20 cm | Cảnh báo gần, còi trung bình |
+| 1 | 2 đến 10 cm | Cảnh báo gần nhất, còi nhanh; cảm biến trước xác nhận vùng AEB khi đang chuyển động |
 | FF | Thiếu mẫu hoặc ngoài khoảng đo hợp lệ | Cặp FF FF |
 
-Mức 1 là gần nhất theo ghi chú trong PDF. BCM chọn mức nguy hiểm nhất giữa trái và phải. Còi bật 100 ms với chu kỳ 1.400/800/250 ms cho mức 3/2/1. Cặp giữa trong 030 thuộc cảm biến trước, phục vụ ACC/AEB.
+Mức 1 là gần nhất theo ghi chú trong PDF. BCM chọn mức nguy hiểm nhất giữa trái, trước và phải để điều khiển một còi. Còi bật 100 ms với chu kỳ 1.400/800/250 ms cho mức 3/2/1. Cặp giữa trong 030 thuộc cảm biến trước, vừa cảnh báo còi vừa phục vụ ACC/AEB. Mức 3 và 2 của cảm biến trước chỉ cảnh báo âm thanh, không tự kích hoạt AEB. Mức 1 vẫn kêu nhanh trong khi ADAS xét điều kiện phanh; BCM không tạo lệnh phanh từ dữ liệu khoảng cách.
 
 AEB có ưu tiên trước CC/ACC và chỉ cảnh báo trong vùng mức 1, tối đa 10 cm. Phanh cần hai lần đo Echo mới liên tiếp ở tối đa 10 cm, đồng thời cả khoảng cách thô hiện tại và khoảng cách đã lọc đều ở trong vùng đó. Mỗi mẫu được tính một lần theo sequence của cảm biến; chạy lại task 10 ms không tính thêm mẫu. Mẫu xa hoặc không hợp lệ làm mất chuỗi xác nhận. Phạm vi trên 10 cm tiếp tục phục vụ ACC và cảnh báo điểm mù của BCM.
 
@@ -114,6 +114,7 @@ Chạy kiểm thử hồi quy ACC/AEB trên máy có Python 3 và GCC bằng l�
 
 ~~~sh
 python tests/test_acc_aeb.py
+python tests/test_center_buzzer.py
 ~~~
 
 Nếu chỉ PWM ngừng nhưng các bộ đếm task và CAN vẫn tăng, đó là trạng thái điều khiển cần giải mã, khác với treo CPU. Khi thử nếu thật sự ngừng task, ghi các bộ đếm trong adasDiagnostics, trạng thái startup và trace cuối cùng để xác định vị trí dừng. Chưa có phép đo trên board để khẳng định đã loại hết lỗi treo.
