@@ -50,12 +50,20 @@ Các hệ số PI là hệ số bàn thử ban đầu. Cần đo RPM thực, PWM
 | 0 | >50 cm | Không cảnh báo khoảng cách |
 | 3 | >20 đến 50 cm | Cảnh báo xa, còi bên chậm |
 | 2 | >10 đến 20 cm | Cảnh báo gần, còi bên trung bình |
-| 1 | 2 đến 10 cm | Cảnh báo gần nhất, còi bên nhanh; cảm biến trước kích hoạt AEB khi đang chuyển động |
+| 1 | 2 đến 10 cm | Cảnh báo gần nhất, còi bên nhanh; cảm biến trước xác nhận vùng AEB khi đang chuyển động |
 | FF | Thiếu mẫu hoặc ngoài khoảng đo hợp lệ | Cặp FF FF |
 
 Mức 1 là gần nhất theo ghi chú trong PDF. BCM chọn mức nguy hiểm nhất giữa trái và phải. Còi bật 100 ms với chu kỳ 1.400/800/250 ms cho mức 3/2/1. Cặp giữa trong 030 thuộc cảm biến trước, phục vụ ACC/AEB.
 
-AEB có ưu tiên trước CC/ACC. Khoảng cách trước tối đa 10 cm khi đang chuyển động kích hoạt phanh và hủy lựa chọn CC/ACC. Khoảng cách trên 10 đến 50 cm cảnh báo. AEB không dùng TTC để phanh từ vùng xa. Để nhả AEB cần ít nhất 20 cm, ba mẫu rõ, giữ tối thiểu 300 ms, xe đã dừng và ga đã nhả hoặc đang đạp phanh chân. Mất Echo hoặc đổi nút OFF không nhả một lệnh phanh đã khóa. Sau khi nhả, hệ thống về điều khiển tay; muốn giữ tốc độ phải chọn lại.
+AEB có ưu tiên trước CC/ACC và chỉ cảnh báo trong vùng mức 1, tối đa 10 cm. Phanh cần hai lần đo Echo mới liên tiếp ở tối đa 10 cm, đồng thời cả khoảng cách thô hiện tại và khoảng cách đã lọc đều ở trong vùng đó. Mỗi mẫu được tính một lần theo sequence của cảm biến; chạy lại task 10 ms không tính thêm mẫu. Mẫu xa hoặc không hợp lệ làm mất chuỗi xác nhận. Phạm vi trên 10 cm tiếp tục phục vụ ACC và cảnh báo điểm mù của BCM.
+
+ACC quyết định FREE/CRAWL/STOP theo khoảng cách đã lọc, cùng số đo phát trong 030. Một mẫu thô giảm đột ngột còn 5 hoặc 15 cm trong khi số đo lọc vẫn là 30 cm sẽ không tự chuyển ACC sang phanh khẩn cấp hoặc STOP.
+
+Cảm biến trước được quét danh định mỗi 130 ms. Xác nhận hai Echo thêm khoảng 130 ms sau mẫu gần đầu tiên; trường hợp vượt ngưỡng ngay sau lượt quét có thể cần khoảng 260 ms cộng trễ xử lý/CAN. Đây là lựa chọn lọc nhiễu của mô hình bàn thử, cần đo trên phần cứng.
+
+Trong ACC STOP/HOLD khi xe đã đứng yên, vị trí biến trở ga đang giữ không được xem là xe đang chuyển động để kích hoạt AEB. Nếu tốc độ đo vẫn trên 2 km/h, AEB tiếp tục có quyền can thiệp trong vùng gần đã xác nhận. Ý định đạp ga khi điều khiển tay và khi chưa vào STOP/HOLD vẫn được xét.
+
+Để nhả AEB cần ít nhất 20 cm, ba mẫu rõ, giữ tối thiểu 300 ms, xe đã dừng và ga đã nhả hoặc đang đạp phanh chân. Mất Echo hoặc đổi nút OFF không nhả một lệnh phanh đã khóa. Nếu mất đầu vào trong RECOVERY, bộ điều khiển quay lại BRAKING và chờ đủ điều kiện rõ đường trước khi phục hồi lại. Sau khi nhả, hệ thống về điều khiển tay; muốn giữ tốc độ phải chọn lại.
 
 ACC tự STOP ở dưới 20 cm vẫn giữ lựa chọn ACC. BCM chỉ hủy theo phanh chân, AEB thực sự hoặc người lái hủy CC bằng ga.
 
@@ -100,7 +108,13 @@ candump -tz can0,010:7FF,011:7FF,020:7FF,021:7FF,030:7FF,050:7FF,051:7FF,070:7FF
 2. Tạo tốc độ trên 30 km/h, chọn CC, nhả ga. Mục tiêu 020 giữ giá trị lúc chọn. Tăng ga hơn ngưỡng duty chốt để xác nhận CC hủy; nhả ga không tự bật lại.
 3. Chọn ACC với vật trước 60 cm, xác nhận mục tiêu 50 km/h. Đưa vật tới 30 cm để thấy mục tiêu 30 km/h. Đưa tới 15 cm để thấy STOP, mục tiêu 0 và đèn phanh.
 4. Trả vật về 30 cm trước 3 giây để tự đi lại. Lặp lại và giữ 15 cm trên 3 giây để vào HOLD. Di chuyển vật ra nhưng giữ ga như cũ phải tiếp tục HOLD. Nhả rồi tăng ga hơn 50 ADC để xác nhận đi lại.
-5. Khi động cơ quay, đưa vật trước vào 8 cm để thử AEB. Xác nhận CC/ACC tắt, phanh giữ và chỉ nhả khi đáp ứng điều kiện rõ đường/ga. Thử riêng vật bên 40/15/8 cm để nghe ba nhịp còi.
+5. Khi động cơ quay, giữ vật trước ở 8 cm qua ít nhất hai lượt đo mới để thử AEB. Xác nhận CC/ACC tắt, phanh giữ và chỉ nhả khi đáp ứng điều kiện rõ đường/ga. Thử riêng vật bên 40/15/8 cm để nghe ba nhịp còi.
+
+Chạy kiểm thử hồi quy ACC/AEB trên máy có Python 3 và GCC bằng lệnh sau. Bộ thử gọi hàm controller và bộ lọc sonar trực tiếp từ main.c, gồm xung đo thấp đơn lẻ, xác nhận Echo mới, STOP/HOLD, phanh khi vẫn đang lăn, khóa phanh qua mất tín hiệu và chốt CC.
+
+~~~sh
+python tests/test_acc_aeb.py
+~~~
 
 Nếu chỉ PWM ngừng nhưng các bộ đếm task và CAN vẫn tăng, đó là trạng thái điều khiển cần giải mã, khác với treo CPU. Khi thử nếu thật sự ngừng task, ghi các bộ đếm trong adasDiagnostics, trạng thái startup và trace cuối cùng để xác định vị trí dừng. Chưa có phép đo trên board để khẳng định đã loại hết lỗi treo.
 

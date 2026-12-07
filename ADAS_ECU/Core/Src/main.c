@@ -61,7 +61,7 @@ typedef struct {
     uint32_t aebAtMs, recoveryAtMs, stopAtMs, holdDriverAtMs;
     uint16_t holdPedalAdc;
     uint8_t ccBlocked, accBlocked, haveOff, setKmh, ccReferenceDutyPct;
-    uint8_t clearCount, accBrakeLatched;
+    uint8_t nearCount, clearCount, accBrakeLatched;
 } AdasController;
 
 typedef enum { SONAR_IDLE, SONAR_WAIT_RISE, SONAR_WAIT_FALL, SONAR_DONE, SONAR_TIMEOUT } SonarPhase;
@@ -155,9 +155,10 @@ typedef struct {
 #define ADAS_HOLD_PEDAL_DELTA_ADC 50U
 #define ADAS_STOP_SPEED_KMH       2U
 
-#define ADAS_AEB_IMMEDIATE_CM     10U
+#define ADAS_AEB_BRAKE_CM         10U
 #define ADAS_AEB_RELEASE_CM       20U
-#define ADAS_AEB_WARN_CM          50U
+#define ADAS_AEB_WARN_CM          10U
+#define ADAS_AEB_NEAR_SAMPLES     2U
 #define ADAS_AEB_MIN_HOLD_MS      300U
 #define ADAS_AEB_RECOVERY_MS      500U
 #define ADAS_AEB_CLEAR_SAMPLES    3U
@@ -365,9 +366,14 @@ static AdasReason InputFault(const AdasInputs *in, uint32_t now)
 static void UpdateFront(AdasController *s, const AdasInputs *in, int valid)
 {
     const AdasRange *f = &in->range[ADAS_FRONT];
-    if (!valid) { s->clearCount = 0U; return; }
+    if (!valid) { s->nearCount = 0U; s->clearCount = 0U; return; }
     if (s->frontSeq == f->sequence) return;
     s->frontSeq = f->sequence;
+    /* Count new echoes, not repeated executions of the 10 ms control task.
+     * A single short echo must not override ACC while 030 still reports far. */
+    if (f->rawCm <= ADAS_AEB_BRAKE_CM) {
+        if (s->nearCount < ADAS_AEB_NEAR_SAMPLES) ++s->nearCount;
+    } else s->nearCount = 0U;
     if (f->rawCm >= ADAS_AEB_RELEASE_CM && f->cm >= ADAS_AEB_RELEASE_CM) {
         if (s->clearCount < ADAS_AEB_CLEAR_SAMPLES) ++s->clearCount;
     } else s->clearCount = 0U;
@@ -378,8 +384,10 @@ static void StepAeb(AdasController *s, const AdasInputs *in, uint32_t now,
 {
     const AdasRange *f = &in->range[ADAS_FRONT];
     int enabled = !in->modeSeen || (in->mode & ADAS_MODE_AEB) != 0U;
+    int accHolding = (in->mode & 3U) == ADAS_MODE_ACC &&
+                     (s->acc == ACC_STOPPED || s->acc == ACC_HOLD);
     int moving = in->speedKmh > ADAS_STOP_SPEED_KMH ||
-                 (in->driverValid && in->pedalPct > 2U);
+                 (!accHolding && in->driverValid && in->pedalPct > 2U);
 
     if (s->aeb == AEB_BRAKING) {
         /* Lost Echo and an OFF button cannot release an asserted brake.
@@ -391,16 +399,24 @@ static void StepAeb(AdasController *s, const AdasInputs *in, uint32_t now,
         }
         return;
     }
+    if (s->aeb == AEB_RECOVERY) {
+        /* A failed input must not release a previously latched brake. */
+        if (fault != ADAS_OK || !frontValid) {
+            s->aeb = AEB_BRAKING; s->aebAtMs = now; s->clearCount = 0U;
+        }
+        if (s->aeb == AEB_BRAKING || now - s->recoveryAtMs < ADAS_AEB_RECOVERY_MS)
+            return;
+    }
     if (!enabled) { s->aeb = AEB_OFF; return; }
     if (fault != ADAS_OK || !frontValid) { s->aeb = AEB_FAULT; return; }
-    if (moving && f->rawCm <= ADAS_AEB_IMMEDIATE_CM) {
+    if (moving && s->nearCount >= ADAS_AEB_NEAR_SAMPLES &&
+        f->rawCm <= ADAS_AEB_BRAKE_CM && f->cm <= ADAS_AEB_BRAKE_CM) {
         s->aeb = AEB_BRAKING; s->aebAtMs = now; s->clearCount = 0U;
         s->ccBlocked = 1U; s->accBlocked = 1U;
         s->blockedReason = ADAS_AEB_INTERVENTION;
         return;
     }
-    if (s->aeb == AEB_RECOVERY && now - s->recoveryAtMs < ADAS_AEB_RECOVERY_MS) return;
-    s->aeb = moving && f->rawCm <= ADAS_AEB_WARN_CM ? AEB_WARNING : AEB_MONITOR;
+    s->aeb = moving && f->cm <= ADAS_AEB_WARN_CM ? AEB_WARNING : AEB_MONITOR;
 }
 
 static void StepCc(AdasController *s, const AdasInputs *in, AdasOutput *out)
@@ -435,7 +451,9 @@ static void StepAcc(AdasController *s, const AdasInputs *in, uint32_t now,
                     AdasOutput *out)
 {
     const AdasRange *f = &in->range[ADAS_FRONT];
-    uint16_t distance = f->rawCm < f->cm ? f->rawCm : f->cm;
+    /* Use the same filtered distance exported in 030 for normal Stop & Go.
+     * The independent AEB path above handles confirmed emergency echoes. */
+    uint16_t distance = f->cm;
     int clear = distance >= ADAS_ACC_STOP_CM;
 
     if (s->acc == ACC_HOLD) {
